@@ -262,7 +262,7 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
           {
             ok: true,
             service: 'magpie-model-lab-pro',
-            version: '0.2.0',
+            version: '0.2.1',
             port: boundPort,
             configDigest,
             demo: config.demo,

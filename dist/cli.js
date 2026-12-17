@@ -2559,7 +2559,7 @@ import { randomBytes as randomBytes4, randomInt } from "node:crypto";
 import { randomUUID } from "node:crypto";
 var DEFAULT_SINGLE_MODEL_CHAR_BUDGET = 1e6;
 var DEFAULT_ROUND_CHAR_BUDGET = 6e6;
-var USER_AGENT = "magpie-model-lab-pro/0.2.0";
+var USER_AGENT = "magpie-model-lab-pro/0.2.1";
 function isRestrictedTemperatureModel(model) {
   const low = String(model || "").toLowerCase();
   return /\bo[134](?:-|$)/.test(low) || /\bgpt-5\b|\bgpt-5[.-]/.test(low) || low.includes("codex");
@@ -6169,7 +6169,7 @@ async function startLabServer(config2) {
           {
             ok: true,
             service: "magpie-model-lab-pro",
-            version: "0.2.0",
+            version: "0.2.1",
             port: boundPort,
             configDigest,
             demo: config2.demo

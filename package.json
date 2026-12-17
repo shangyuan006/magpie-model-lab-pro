@@ -1,7 +1,15 @@
 {
   "name": "magpie-model-lab-pro",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Magpie Model Lab Pro: Pelican Animation, Anti-Memorization Candy & Seeded Reasoning, Dubias Fingerprint + Differential Tokenizer Probe, Visual Auto-Judging, and Scheduled Monitoring for Magpie Desktop & Docker/Web.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shangyuan006/magpie-model-lab-pro.git"
+  },
+  "homepage": "https://github.com/shangyuan006/magpie-model-lab-pro#readme",
+  "bugs": {
+    "url": "https://github.com/shangyuan006/magpie-model-lab-pro/issues"
+  },
   "type": "module",
   "license": "MIT",
   "main": "dist/plugin.js",
@@ -28,6 +36,11 @@
     "check": "npm run typecheck && npm run build && npm run audit:dual && npm run test"
   },
   "magpie": {
+    "name": "Model Lab Pro",
+    "summary": {
+      "en": "Desktop & Docker dual-compatible Model Lab: animated pelican visual judging, anti-memorization candy/seeded reasoning, Dubias 11-lang fingerprint + differential tokenizer probe, and scheduled monitoring.",
+      "zh": "桌面端与 Docker/Web 双端兼容的模型实验室：鹈鹕动画与 6 帧视觉自动评分、糖果与参数化防背题推理、Dubias 11 语种模型指纹 + 差分分词器探测、节假日/免打扰定时巡检。"
+    },
     "page": {
       "title": "Model Lab Pro",
       "titles": {
