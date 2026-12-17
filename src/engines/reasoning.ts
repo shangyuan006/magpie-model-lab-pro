@@ -23,7 +23,7 @@ export const REASONING_SUITES: ReasoningSuiteMeta[] = [
     id: 'full-reasoning-v1',
     version: '1.0',
     name: '综合防背题推理全集（8 题）',
-    description: '合并糖果递推、逻辑变体（三盒/分组钥匙/环灯）与参数化能力题，按 Seed 动态生成数字防背题。',
+    description: '合并糖果递推、逻辑变体（抽屉原理/分组钥匙/编号灯）与参数化能力题，按 Seed 动态生成数字防背题。',
   },
   {
     id: 'candy-classic-v1',
@@ -35,7 +35,7 @@ export const REASONING_SUITES: ReasoningSuiteMeta[] = [
     id: 'anti-mem-variants-v1',
     version: '1.0',
     name: '逻辑变体防背题（3 题）',
-    description: '三盒全错标签推理、分组钥匙最坏试错次数与环形开关奇偶状态题。',
+    description: '抽屉原理同色保底、分组钥匙最坏试错次数与编号拉线灯终态计数。',
   },
   {
     id: 'seeded-ability-v1',
@@ -270,13 +270,33 @@ export function extractReasoningAnswer(rawText: string, matcher: 'exact-number' 
     }
   }
 
-  // 2. LaTeX \boxed{...}
-  const boxedMatches = Array.from(text.matchAll(/\\boxed\{([^}]+)\}/g));
-  if (boxedMatches.length > 0) {
-    const raw = boxedMatches[boxedMatches.length - 1][1].trim();
+  // 2. LaTeX \boxed{...} with balanced nested brace support (e.g. \boxed{\text{答} 42})
+  const boxedValues: string[] = [];
+  let searchFrom = 0;
+  for (;;) {
+    const idx = text.indexOf('\\boxed{', searchFrom);
+    if (idx < 0) break;
+    let depth = 0;
+    let end = -1;
+    for (let i = idx + 6; i < text.length; i++) {
+      if (text[i] === '{') depth++;
+      else if (text[i] === '}') {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end < 0) break;
+    boxedValues.push(text.slice(idx + 7, end).trim());
+    searchFrom = end + 1;
+  }
+  if (boxedValues.length > 0) {
+    const raw = boxedValues[boxedValues.length - 1];
     if (matcher === 'exact-number') {
-      const num = raw.match(/-?\d+(?:[.,]\d+)?/);
-      if (num) return normalize(num[0]);
+      const nums = Array.from(raw.matchAll(/-?\d+(?:[.,]\d+)?/g)).map((m) => m[0]);
+      if (nums.length > 0) return normalize(nums[nums.length - 1]);
     } else {
       return normalize(raw);
     }
@@ -318,22 +338,28 @@ export interface ExecuteReasoningOptions {
   suiteId?: string;
   seed?: number;
   planId?: string;
+  existingRun?: ReasoningRun;
   signal?: AbortSignal;
 }
 
-export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promise<ReasoningRun> {
-  const suiteId = REASONING_SUITES.some((s) => s.id === opts.suiteId)
-    ? opts.suiteId!
+export function createPendingReasoningRun(params: {
+  targets: AccountTarget[];
+  suiteId?: string;
+  seed?: number;
+  planId?: string;
+}): { run: ReasoningRun; questions: ReasoningQuestion[] } {
+  const suiteId = REASONING_SUITES.some((s) => s.id === params.suiteId)
+    ? params.suiteId!
     : 'full-reasoning-v1';
   const suiteMeta = REASONING_SUITES.find((s) => s.id === suiteId)!;
-  const seed = Number.isInteger(opts.seed) ? opts.seed! : randomInt(100_000, 999_999);
+  const seed = Number.isInteger(params.seed) ? params.seed! : randomInt(100_000, 999_999);
   const questions = generateReasoningQuestions(suiteId, seed);
 
   const run: ReasoningRun = {
     id: `rsn-${Date.now()}-${randomBytes(4).toString('hex')}`,
     module: 'reasoning',
     createdAt: new Date().toISOString(),
-    planId: opts.planId,
+    planId: params.planId,
     suiteId,
     suiteVersion: suiteMeta.version,
     seed,
@@ -344,7 +370,7 @@ export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promis
       prompt: q.prompt,
       expectedAnswer: q.expectedAnswer,
     })),
-    items: opts.targets.map((target, idx) => ({
+    items: params.targets.map((target, idx) => ({
       id: `ritem-${idx + 1}-${randomBytes(3).toString('hex')}`,
       target,
       status: 'pending',
@@ -362,6 +388,22 @@ export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promis
       answers: [],
     })),
   };
+  return { run, questions };
+}
+
+export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promise<ReasoningRun> {
+  const created = opts.existingRun
+    ? {
+        run: opts.existingRun,
+        questions: generateReasoningQuestions(opts.existingRun.suiteId, opts.existingRun.seed),
+      }
+    : createPendingReasoningRun({
+        targets: opts.targets,
+        suiteId: opts.suiteId,
+        seed: opts.seed,
+        planId: opts.planId,
+      });
+  const { run, questions } = created;
 
   await opts.store.upsertRun(run);
   opts.events.emit('run:update', { runId: run.id, module: 'reasoning', run }, `run:${run.id}`);
@@ -386,9 +428,9 @@ export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promis
           apiKey: opts.apiKey,
           target: item.target,
           messages: [{ role: 'user', content: q.prompt }],
-          maxTokens: 2048,
+          // Omit low maxTokens cap so thinking/reasoning models do not truncate CoT before FINAL_ANSWER
           roundBudget,
-          timeoutMs: 90_000,
+          timeoutMs: 120_000,
           signal: opts.signal,
         });
         const graded = gradeReasoningAnswer(res.text, q);
@@ -448,9 +490,14 @@ export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promis
       opts.events.emit('run:update', { runId: run.id, module: 'reasoning', run }, `run:${run.id}`);
     }
 
-    item.status = answers.every((a) => Boolean(a.error)) ? 'error' : 'done';
-    if (item.status === 'error') {
-      item.error = answers[0]?.error || '全部题目请求失败';
+    if (opts.signal?.aborted || answers.length < questions.length) {
+      item.status = 'aborted';
+      item.error = '任务中途取消或进入免打扰时段，未计入退化统计。';
+    } else {
+      item.status = answers.every((a) => Boolean(a.error)) ? 'error' : 'done';
+      if (item.status === 'error') {
+        item.error = answers[0]?.error || '全部题目请求失败';
+      }
     }
     await opts.store.upsertRun(run);
     opts.events.emit('run:update', { runId: run.id, module: 'reasoning', run }, `run:${run.id}`);

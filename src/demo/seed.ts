@@ -328,13 +328,12 @@ export async function seedDemoStoreIfEmpty(store: LabStore): Promise<void> {
           familyName: 'Claude',
           score: 3.142,
           probability: 0.918,
-          frequencyRank: 1,
-          positionalRank: 1,
+          rank: 1,
         },
         candidates: [
-          { id: 'claude-sonnet-5', displayName: 'claude-sonnet-5', family: 'claude', familyName: 'Claude', score: 3.142, probability: 0.918, frequencyRank: 1, positionalRank: 1 },
-          { id: 'claude-opus-5', displayName: 'claude-opus-5', family: 'claude', familyName: 'Claude', score: 1.984, probability: 0.064, frequencyRank: 2, positionalRank: 2 },
-          { id: 'claude-sonnet-4.6', displayName: 'claude-sonnet-4.6', family: 'claude', familyName: 'Claude', score: 1.12, probability: 0.018, frequencyRank: 3, positionalRank: 3 },
+          { id: 'claude-sonnet-5', displayName: 'claude-sonnet-5', family: 'claude', familyName: 'Claude', score: 3.142, probability: 0.918, rank: 1 },
+          { id: 'claude-opus-5', displayName: 'claude-opus-5', family: 'claude', familyName: 'Claude', score: 1.984, probability: 0.064, rank: 2 },
+          { id: 'claude-sonnet-4.6', displayName: 'claude-sonnet-4.6', family: 'claude', familyName: 'Claude', score: 1.12, probability: 0.018, rank: 3 },
         ],
         samples: [
           { index: 1, language: 'zh', expectedCount: 308, parsedCount: 308, valid: true, truncatedEarly: true, latencyMs: 3120, routeVerification: { status: 'verified', requestedModel: 'claude-sonnet-5', observedModel: 'claude-sonnet-5' }, usage: { promptTokens: 112, completionTokens: 920, totalTokens: 1032, estimatedCostUsd: 0.0141 }, diagnostics: { hasNegativeOrDecimal: false, lag1Autocorr: -0.34, adjacentSmallStepRatio: 0.021, gap13SmallStepRatio: 0.041 } },

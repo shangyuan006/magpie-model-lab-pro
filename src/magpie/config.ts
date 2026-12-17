@@ -26,6 +26,16 @@ export interface ResolvedConfig {
 export const DEFAULT_PORT = 3491;
 export const DEFAULT_GATEWAY_ADDR = '127.0.0.1:3425';
 
+export function isLoopbackGatewayUrl(gatewayUrl: string): boolean {
+  try {
+    const parsed = new URL(gatewayUrl);
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || /^127\./.test(host);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Normalizes MAGPIE_ADDR values such as "0.0.0.0:3425", "[::]:3425", or
  * "http://0.0.0.0:3425/v1" into a loopback-reachable base URL without trailing /v1.
@@ -55,19 +65,19 @@ export function normalizeGatewayUrl(rawInput?: string): string {
 
   parsed.search = '';
   parsed.hash = '';
-  const base = parsed.href.replace(/\/+$/, '').replace(/\/v1$/i, '');
-  return base;
+  return parsed.href.replace(/\/+$/, '').replace(/\/v1$/i, '');
 }
 
+/**
+ * Matches yetone/magpie internal/appdir/appdir.go across all platforms (including Windows):
+ * MAGPIE_CONFIG_DIR -> XDG_CONFIG_HOME/magpie -> ~/.config/magpie.
+ */
 export function resolveMagpieConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   if (env.MAGPIE_CONFIG_DIR?.trim()) {
     return resolve(env.MAGPIE_CONFIG_DIR.trim());
   }
   if (env.XDG_CONFIG_HOME?.trim()) {
     return join(resolve(env.XDG_CONFIG_HOME.trim()), 'magpie');
-  }
-  if (process.platform === 'win32' && env.APPDATA?.trim()) {
-    return join(resolve(env.APPDATA.trim()), 'magpie');
   }
   return join(homedir(), '.config', 'magpie');
 }
@@ -93,12 +103,21 @@ export function resolvePluginDataDir(
 
 interface CallerKeyRecord {
   name?: string;
+  secret?: string;
   key?: string;
   token?: string;
+  off?: boolean;
   disabled?: boolean;
   enabled?: boolean;
+  readOnly?: boolean;
+  read_only?: boolean;
+  models?: string[];
 }
 
+/**
+ * Reads caller-keys.json following yetone/magpie internal/access/access.go schema:
+ * fields `secret`, `off`, `readOnly`, `models` (plus fallback aliases `key`/`token`/`disabled`).
+ */
 export function readCallerKeyFromConfigDir(
   magpieConfigDir: string,
   gatewayKeyName?: string,
@@ -116,25 +135,28 @@ export function readCallerKeyFromConfigDir(
         : parsed && typeof parsed === 'object' && Array.isArray((parsed as { keys?: unknown }).keys)
           ? ((parsed as { keys: CallerKeyRecord[] }).keys)
           : [];
-      const enabled = list.filter(
-        (item) =>
-          item &&
-          typeof item === 'object' &&
-          item.disabled !== true &&
-          item.enabled !== false &&
-          typeof (item.key || item.token) === 'string' &&
-          Boolean((item.key || item.token)?.trim()),
-      );
+      const enabled = list.filter((item) => {
+        if (!item || typeof item !== 'object') return false;
+        if (item.off === true || item.disabled === true || item.enabled === false) return false;
+        if (item.readOnly === true || item.read_only === true) return false;
+        if (Array.isArray(item.models) && item.models.length === 1 && item.models[0] === '-') return false;
+        const secret = item.secret ?? item.key ?? item.token;
+        return typeof secret === 'string' && Boolean(secret.trim());
+      });
+
+      const extractSecret = (rec: CallerKeyRecord) =>
+        String(rec.secret ?? rec.key ?? rec.token ?? '').trim();
+
       if (gatewayKeyName?.trim()) {
         const wanted = gatewayKeyName.trim().toLowerCase();
         const exact = enabled.filter((item) => String(item.name ?? '').trim().toLowerCase() === wanted);
         if (exact.length === 1) {
-          return String(exact[0].key || exact[0].token).trim();
+          return extractSecret(exact[0]);
         }
         return '';
       }
       if (enabled.length > 0) {
-        return String(enabled[0].key || enabled[0].token).trim();
+        return extractSecret(enabled[0]);
       }
     } catch {
       // Ignore malformed optional key files
@@ -155,16 +177,29 @@ export function resolveConfig(
   );
   const magpieConfigDir = resolveMagpieConfigDir(env);
   const gatewayKeyName = String(opts.gatewayKeyName || env.MODEL_LAB_PRO_GATEWAY_KEY_NAME || '').trim();
+  const explicitKey = opts.apiKey?.trim() || env.MODEL_LAB_PRO_API_KEY?.trim() || '';
+  const loopback = isLoopbackGatewayUrl(gatewayUrl);
 
-  const apiKey =
-    opts.apiKey?.trim() ||
-    env.MODEL_LAB_PRO_API_KEY?.trim() ||
-    env.MAGPIE_LOCAL_KEY?.trim() ||
-    env.MAGPIE_KEY?.trim() ||
-    env.MAGPIE_GATEWAY_KEY?.trim() ||
-    env.MAGPIE_API_KEY?.trim() ||
-    readCallerKeyFromConfigDir(magpieConfigDir, gatewayKeyName) ||
-    'magpie';
+  let apiKey = explicitKey;
+  if (!apiKey) {
+    if (!loopback) {
+      // P2-5: Never implicitly leak local MAGPIE_LOCAL_KEY / caller-keys.json to non-loopback remote URLs.
+      apiKey = '';
+    } else {
+      // P0-2: Honor explicit gatewayKeyName BEFORE falling back to host-injected MAGPIE_LOCAL_KEY.
+      const namedKey = gatewayKeyName
+        ? readCallerKeyFromConfigDir(magpieConfigDir, gatewayKeyName)
+        : '';
+      apiKey =
+        namedKey ||
+        env.MAGPIE_LOCAL_KEY?.trim() ||
+        env.MAGPIE_KEY?.trim() ||
+        env.MAGPIE_GATEWAY_KEY?.trim() ||
+        env.MAGPIE_API_KEY?.trim() ||
+        readCallerKeyFromConfigDir(magpieConfigDir) ||
+        'magpie';
+    }
+  }
 
   const dataDir = resolvePluginDataDir(opts.dataDir, env);
   const bankSource = (opts.bankSource || env.MODEL_LAB_PRO_BANK_SOURCE || '').trim() || null;

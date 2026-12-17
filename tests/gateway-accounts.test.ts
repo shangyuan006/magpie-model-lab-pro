@@ -1,15 +1,66 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { normalizeGatewayUrl } from '../src/magpie/config.ts';
+import {
+  normalizeGatewayUrl,
+  readCallerKeyFromConfigDir,
+  resolveConfig,
+  resolveMagpieConfigDir,
+} from '../src/magpie/config.ts';
 import { discoverMagpieTargets } from '../src/magpie/accounts.ts';
-import { callMagpieGateway } from '../src/magpie/gateway.ts';
+import { callMagpieGateway, isRestrictedTemperatureModel } from '../src/magpie/gateway.ts';
 
 test('normalizeGatewayUrl rewrites Docker 0.0.0.0 and [::] addresses to loopback', () => {
   assert.equal(normalizeGatewayUrl('0.0.0.0:3425'), 'http://127.0.0.1:3425');
   assert.equal(normalizeGatewayUrl('http://0.0.0.0:3425/v1/'), 'http://127.0.0.1:3425');
   assert.equal(normalizeGatewayUrl('[::]:3425'), 'http://[::1]:3425');
   assert.equal(normalizeGatewayUrl('http://127.0.0.1:3425/v1'), 'http://127.0.0.1:3425');
+});
+
+test('config resolves ~/.config/magpie on all OS, reads secret/off, honors gatewayKeyName, and protects non-loopback hosts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mlp-cfg-test-'));
+  try {
+    // Even if APPDATA is set on Windows, default config dir must be ~/.config/magpie
+    const defDir = resolveMagpieConfigDir({ APPDATA: 'C:\\FakeAppData' });
+    assert.equal(defDir, join(homedir(), '.config', 'magpie'));
+
+    await writeFile(
+      join(dir, 'caller-keys.json'),
+      JSON.stringify([
+        { name: 'disabled-key', secret: 'sec-off', off: true },
+        { name: 'readonly-key', secret: 'sec-ro', readOnly: true },
+        { name: 'no-models', secret: 'sec-none', models: ['-'] },
+        { name: 'lab-key', secret: 'sec-lab-real', off: false },
+      ]),
+      'utf8',
+    );
+
+    assert.equal(readCallerKeyFromConfigDir(dir, 'lab-key'), 'sec-lab-real');
+    assert.equal(readCallerKeyFromConfigDir(dir, 'disabled-key'), '');
+
+    // Explicit gatewayKeyName MUST take priority over host MAGPIE_LOCAL_KEY
+    const cfgNamed = resolveConfig(
+      { gatewayKeyName: 'lab-key' },
+      { MAGPIE_CONFIG_DIR: dir, MAGPIE_LOCAL_KEY: 'host-default-key' },
+    );
+    assert.equal(cfgNamed.apiKey, 'sec-lab-real');
+
+    // Non-loopback gateway URL without explicit apiKey must NOT leak local MAGPIE_LOCAL_KEY
+    const cfgRemote = resolveConfig(
+      { gatewayUrl: 'https://remote-gateway.example.com' },
+      { MAGPIE_CONFIG_DIR: dir, MAGPIE_LOCAL_KEY: 'secret-local-only' },
+    );
+    assert.equal(cfgRemote.apiKey, '');
+
+    assert.equal(isRestrictedTemperatureModel('o3'), true);
+    assert.equal(isRestrictedTemperatureModel('gpt-5.2'), true);
+    assert.equal(isRestrictedTemperatureModel('claude-sonnet-5'), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('discoverMagpieTargets expands local accounts, disambiguates labels, and excludes Remote/auto/group', async () => {

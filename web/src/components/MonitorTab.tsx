@@ -7,8 +7,8 @@ import type {
   MonitorPlan,
   UsageLedgerEntry,
 } from '../../../src/types.ts';
-import type { LabApiClient } from '../api.ts';
-import { downloadBlob, maskAccountName } from '../magpie-bridge.ts';
+import type { BootstrapPayload, LabApiClient } from '../api.ts';
+import { copyTextSafely, exportBlobSafely, isEmbeddedInMagpie, maskAccountName } from '../magpie-bridge.ts';
 
 interface MonitorTabProps {
   api: LabApiClient;
@@ -16,10 +16,13 @@ interface MonitorTabProps {
   usageLedger: UsageLedgerEntry[];
   calendar: FingerprintCalendarCell[];
   verdicts: DegradationVerdict[];
+  allTargets: AccountTarget[];
   selectedTargets: AccountTarget[];
+  suites: BootstrapPayload['suites'];
   masked: boolean;
   onReload: () => Promise<void>;
   onError: (msg: string) => void;
+  onNotice: (msg: string) => void;
 }
 
 export function MonitorTab(props: MonitorTabProps) {
@@ -33,12 +36,18 @@ export function MonitorTab(props: MonitorTabProps) {
   const [holidayRegion, setHolidayRegion] = useState<'CN' | 'US' | 'WEEKEND_ONLY'>('CN');
   const [restDaySamples, setRestDaySamples] = useState(3);
   const [includeTokenizer, setIncludeTokenizer] = useState(true);
+  const [planSuiteId, setPlanSuiteId] = useState(props.suites[0]?.id || 'full-reasoning-v1');
+  const [planJudgeId, setPlanJudgeId] = useState('');
 
   const handleCreatePlan = async () => {
     if (!props.selectedTargets.length) {
       props.onError('请先在左侧选择至少一个巡检目标。');
       return;
     }
+    const visualJudgeTarget =
+      module === 'pelican' && planJudgeId
+        ? props.allTargets.find((t) => t.id === planJudgeId) || null
+        : null;
     try {
       await props.api.savePlan({
         name,
@@ -50,7 +59,12 @@ export function MonitorTab(props: MonitorTabProps) {
         holidayRegion,
         restDaySamples,
         targets: props.selectedTargets,
-        options: { includeTokenizer, earlyStop: true },
+        options: {
+          includeTokenizer: module === 'fingerprint' ? includeTokenizer : undefined,
+          earlyStop: module === 'fingerprint' ? true : undefined,
+          suiteId: module === 'reasoning' ? planSuiteId : undefined,
+          visualJudgeTarget,
+        },
       });
       await props.onReload();
     } catch (err) {
@@ -61,8 +75,22 @@ export function MonitorTab(props: MonitorTabProps) {
   const handleExportJson = async () => {
     try {
       const data = await props.api.exportSnapshot();
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
-      downloadBlob(blob, `magpie-model-lab-pro-export-${new Date().toISOString().slice(0, 10)}.json`);
+      const text = JSON.stringify(data, null, 2);
+      if (isEmbeddedInMagpie()) {
+        const copied = await copyTextSafely(text);
+        if (copied) {
+          props.onNotice(`已复制完整 JSON 快照到剪贴板（${(text.length / 1024).toFixed(1)} KiB，Magpie 沙箱不支持直接下载 JSON 文件）。`);
+          return;
+        }
+      }
+      const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+      const res = await exportBlobSafely(
+        blob,
+        `magpie-model-lab-pro-export-${new Date().toISOString().slice(0, 10)}.json`,
+      );
+      if (res.savedVia === 'modal') {
+        props.onNotice('无法在沙箱中直接下载，请点击剪贴板权限或独立浏览器打开导出。');
+      }
     } catch (err) {
       props.onError((err as Error).message);
     }
@@ -75,11 +103,11 @@ export function MonitorTab(props: MonitorTabProps) {
           <div>
             <h3>定时巡检计划（发前幂等回执 · 跳过休眠不补跑 · 免打扰自动中断 · 节假日/调休抽样）</h3>
             <div className="muted">
-              内置中国大陆 2026–2027 放假与调休补班日历，休息日按 SHA-256 确定性种子均分抽样，重启不漂移。
+              内置中国大陆 2026–2027 放假与调休补班日历，休息日设为 0 次将严格跳过至下一工作日。
             </div>
           </div>
           <button className="btn btn-sm" onClick={handleExportJson}>
-            导出全部 JSON（浏览器下载）
+            {isEmbeddedInMagpie() ? '复制全部 JSON 快照' : '导出全部 JSON'}
           </button>
         </div>
 
@@ -107,7 +135,7 @@ export function MonitorTab(props: MonitorTabProps) {
             />
           </label>
           <label className="row">
-            <span className="muted">抖动±分</span>
+            <span className="muted">抖动±分(0-15)</span>
             <input
               className="input"
               type="number"
@@ -140,7 +168,7 @@ export function MonitorTab(props: MonitorTabProps) {
           </select>
 
           <label className="row">
-            <span className="muted">休息日抽样次数</span>
+            <span className="muted">休息日抽样次数(0=停跑)</span>
             <input
               className="input"
               type="number"
@@ -161,6 +189,27 @@ export function MonitorTab(props: MonitorTabProps) {
               />
               <span>含分词器</span>
             </label>
+          )}
+
+          {module === 'reasoning' && (
+            <select className="select" value={planSuiteId} onChange={(e) => setPlanSuiteId(e.target.value)}>
+              {props.suites.map((s) => (
+                <option key={s.id} value={s.id}>
+                  题库: {s.name}
+                </option>
+              ))}
+            </select>
+          )}
+
+          {module === 'pelican' && (
+            <select className="select" value={planJudgeId} onChange={(e) => setPlanJudgeId(e.target.value)}>
+              <option value="">定时视觉评委（可选，需本机 Chrome）</option>
+              {props.allTargets.map((t) => (
+                <option key={t.id} value={t.id}>
+                  评委: {t.model} ({maskAccountName(t.accountLabel, props.masked)})
+                </option>
+              ))}
+            </select>
           )}
 
           <button className="btn btn-primary" onClick={handleCreatePlan}>
@@ -185,6 +234,10 @@ export function MonitorTab(props: MonitorTabProps) {
                 <tr key={p.id}>
                   <td>
                     <strong>{p.name}</strong>
+                    {p.options.visualJudgeTarget && (
+                      <div className="muted">评委: {p.options.visualJudgeTarget.model}</div>
+                    )}
+                    {p.options.suiteId && <div className="muted">题库: {p.options.suiteId}</div>}
                   </td>
                   <td>
                     <span className="badge">{p.module}</span>
@@ -211,6 +264,7 @@ export function MonitorTab(props: MonitorTabProps) {
                         onClick={async () => {
                           try {
                             await props.api.runPlanNow(p.id);
+                            props.onNotice(`已触发巡检计划「${p.name}」后台执行`);
                             await props.onReload();
                           } catch (err) {
                             props.onError((err as Error).message);

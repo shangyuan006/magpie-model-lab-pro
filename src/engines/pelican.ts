@@ -257,43 +257,54 @@ export interface ExecutePelicanOptions {
   signal?: AbortSignal;
 }
 
-export async function executePelicanRun(opts: ExecutePelicanOptions): Promise<PelicanRun> {
-  const isRetry = Boolean(opts.existingRun);
-  const scene = opts.existingRun
-    ? pickPelicanScene(opts.existingRun.sceneId)
-    : pickPelicanScene(opts.sceneId);
-  const challengeCode = opts.existingRun?.challengeCode || generateChallengeCode();
-  const prompt = opts.existingRun?.prompt || buildPelicanPrompt(scene, challengeCode);
+export function createPendingPelicanRun(params: {
+  targets: AccountTarget[];
+  sceneId?: string;
+  planId?: string;
+}): PelicanRun {
+  const scene = pickPelicanScene(params.sceneId);
+  const challengeCode = generateChallengeCode();
+  const prompt = buildPelicanPrompt(scene, challengeCode);
+  return {
+    id: `pel-${Date.now()}-${randomBytes(4).toString('hex')}`,
+    module: 'pelican',
+    createdAt: new Date().toISOString(),
+    planId: params.planId,
+    sceneId: scene.id,
+    sceneTitle: scene.title,
+    challengeCode,
+    prompt,
+    items: params.targets.map((target, idx) => ({
+      id: `item-${idx + 1}-${randomBytes(3).toString('hex')}`,
+      target,
+      status: 'pending',
+      latencyMs: 0,
+      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
+      routeVerification: {
+        status: 'unverified',
+        requestedProvider: target.provider,
+        requestedAccount: target.accountPin,
+        requestedModel: target.model,
+      },
+    })),
+  };
+}
 
+export async function executePelicanRun(opts: ExecutePelicanOptions): Promise<PelicanRun> {
+  const isRetry = Boolean(opts.existingRun && opts.retryItemIds !== undefined);
   const run: PelicanRun = opts.existingRun
     ? structuredClone(opts.existingRun)
-    : {
-        id: `pel-${Date.now()}-${randomBytes(4).toString('hex')}`,
-        module: 'pelican',
-        createdAt: new Date().toISOString(),
+    : createPendingPelicanRun({
+        targets: opts.targets,
+        sceneId: opts.sceneId,
         planId: opts.planId,
-        sceneId: scene.id,
-        sceneTitle: scene.title,
-        challengeCode,
-        prompt,
-        items: opts.targets.map((target, idx) => ({
-          id: `item-${idx + 1}-${randomBytes(3).toString('hex')}`,
-          target,
-          status: 'pending',
-          latencyMs: 0,
-          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
-          routeVerification: {
-            status: 'unverified',
-            requestedProvider: target.provider,
-            requestedAccount: target.accountPin,
-            requestedModel: target.model,
-          },
-        })),
-      };
+      });
+  const challengeCode = run.challengeCode;
+  const prompt = run.prompt;
 
-  const retrySet = opts.retryItemIds ? new Set(opts.retryItemIds) : null;
+  const retrySet = opts.retryItemIds && opts.retryItemIds.length > 0 ? new Set(opts.retryItemIds) : null;
   const itemsToRun = run.items.filter((item) => {
-    if (!isRetry) return true;
+    if (!isRetry) return item.status !== 'done';
     if (retrySet) return retrySet.has(item.id);
     return item.status !== 'done';
   });
@@ -368,8 +379,13 @@ export async function executePelicanRun(opts: ExecutePelicanOptions): Promise<Pe
           res.usage,
         );
       } catch (err) {
-        item.status = 'error';
-        item.error = (err as Error).message || String(err);
+        if (opts.signal?.aborted) {
+          item.status = 'aborted';
+          item.error = '任务已取消。';
+        } else {
+          item.status = 'error';
+          item.error = (err as Error).message || String(err);
+        }
       }
 
       await opts.store.upsertRun(run);

@@ -39,8 +39,9 @@ export interface LoadedFingerprintSnapshot {
 }
 
 /**
- * Hand-written Zstandard frame header pre-check (inspired by xiaopeng66/magpie-model-lab)
- * to defend against decompression bombs before invoking fzstd.
+ * Hand-written RFC 8878 Zstandard multi-frame & block pre-check
+ * to defend against decompression bombs (including multi-frame bombs, huge windows,
+ * and unbounded streaming frames) before invoking fzstd.
  */
 export function precheckZstdBuffer(bytes: Uint8Array): { frames: number; declaredTotalBytes: number } {
   if (bytes.byteLength === 0) throw new Error('Empty Zstd payload.');
@@ -52,19 +53,24 @@ export function precheckZstdBuffer(bytes: Uint8Array): { frames: number; declare
   let frames = 0;
   let declaredTotalBytes = 0;
 
-  while (offset + 4 <= bytes.byteLength) {
+  while (offset < bytes.byteLength) {
+    if (offset + 4 > bytes.byteLength) {
+      throw new Error('Truncated trailing Zstd frame header.');
+    }
     const magic = view.getUint32(offset, true);
     if ((magic & ZSTD_SKIPPABLE_MASK) === ZSTD_SKIPPABLE_MAGIC) {
       if (offset + 8 > bytes.byteLength) throw new Error('Truncated Zstd skippable frame.');
       const skipSize = view.getUint32(offset + 4, true);
+      if (offset + 8 + skipSize > bytes.byteLength) {
+        throw new Error('Truncated Zstd skippable frame payload.');
+      }
       offset += 8 + skipSize;
       frames++;
       if (frames > MAX_ZSTD_FRAMES) throw new Error('Too many Zstd frames.');
       continue;
     }
     if (magic !== ZSTD_MAGIC) {
-      if (frames === 0) throw new Error('Invalid Zstd magic header.');
-      break;
+      throw new Error('Invalid Zstd magic header.');
     }
     frames++;
     if (frames > MAX_ZSTD_FRAMES) throw new Error('Zstd frame count exceeds 4096 limit.');
@@ -73,6 +79,7 @@ export function precheckZstdBuffer(bytes: Uint8Array): { frames: number; declare
     const fhd = bytes[offset + 4];
     const fcsFlag = (fhd >>> 6) & 0x3;
     const singleSegment = Boolean((fhd >>> 5) & 0x1);
+    const hasChecksum = Boolean((fhd >>> 2) & 0x1);
     const dictIdFlag = fhd & 0x3;
     let pos = offset + 5;
 
@@ -81,9 +88,10 @@ export function precheckZstdBuffer(bytes: Uint8Array): { frames: number; declare
       const wd = bytes[pos++];
       const exponent = wd >>> 3;
       const mantissa = wd & 0x7;
-      const windowBase = 1 << (10 + exponent);
+      // Use floating-point exponentiation (NOT 32-bit `1 << n` which overflows at exponent >= 21!)
+      const windowBase = 2 ** (10 + exponent);
       const windowSize = windowBase + (windowBase / 8) * mantissa;
-      if (windowSize > MAX_DECOMPRESSED_BYTES) {
+      if (!Number.isFinite(windowSize) || windowSize > MAX_DECOMPRESSED_BYTES) {
         throw new Error(`Zstd window size (${windowSize}) exceeds 128 MiB limit.`);
       }
     }
@@ -97,28 +105,65 @@ export function precheckZstdBuffer(bytes: Uint8Array): { frames: number; declare
     else if (fcsFlag === 2) fcsSize = 4;
     else fcsSize = 8;
 
+    if (fcsSize === 0) {
+      throw new Error('Zstd frame omits Frame_Content_Size (unbounded streaming frame rejected).');
+    }
     if (pos + fcsSize > bytes.byteLength) throw new Error('Truncated Zstd frame content size.');
+
+    let frameContentSize = 0;
     if (fcsSize === 1) {
-      declaredTotalBytes += bytes[pos];
+      frameContentSize = bytes[pos];
     } else if (fcsSize === 2) {
-      declaredTotalBytes += view.getUint16(pos, true) + 256;
+      frameContentSize = view.getUint16(pos, true) + 256;
     } else if (fcsSize === 4) {
-      declaredTotalBytes += view.getUint32(pos, true);
+      frameContentSize = view.getUint32(pos, true);
     } else if (fcsSize === 8) {
       const lo = view.getUint32(pos, true);
       const hi = view.getUint32(pos + 4, true);
       if (hi > 0 || lo > MAX_DECOMPRESSED_BYTES) {
         throw new Error('Declared Zstd 64-bit content size exceeds 128 MiB limit.');
       }
-      declaredTotalBytes += lo;
+      frameContentSize = lo;
     }
+    pos += fcsSize;
+    declaredTotalBytes += frameContentSize;
     if (declaredTotalBytes > MAX_DECOMPRESSED_BYTES) {
       throw new Error(`Declared Zstd decompressed size (${declaredTotalBytes}) exceeds 128 MiB limit.`);
     }
-    // Single-frame payload is standard for chunked Dubias artifacts; break after validating header
-    break;
+
+    // Walk every block inside this frame so subsequent concatenated frames are also validated
+    let blockCount = 0;
+    for (;;) {
+      if (pos + 3 > bytes.byteLength) throw new Error('Truncated Zstd block header.');
+      const bh = bytes[pos] | (bytes[pos + 1] << 8) | (bytes[pos + 2] << 16);
+      pos += 3;
+      const lastBlock = (bh & 1) === 1;
+      const blockType = (bh >>> 1) & 3;
+      const blockSize = bh >>> 3;
+      blockCount++;
+      if (blockCount > 65536) throw new Error('Zstd block count exceeds safety limit.');
+      if (blockType === 3) throw new Error('Reserved Zstd block type encountered.');
+      if (blockType === 1) {
+        // RLE block: 1 byte in stream expands to blockSize bytes
+        if (blockSize > MAX_DECOMPRESSED_BYTES) throw new Error('Zstd RLE block exceeds 128 MiB limit.');
+        if (pos + 1 > bytes.byteLength) throw new Error('Truncated Zstd RLE block.');
+        pos += 1;
+      } else {
+        // Raw (0) or Compressed (2): blockSize bytes in stream
+        if (pos + blockSize > bytes.byteLength) throw new Error('Truncated Zstd block payload.');
+        pos += blockSize;
+      }
+      if (lastBlock) break;
+    }
+
+    if (hasChecksum) {
+      if (pos + 4 > bytes.byteLength) throw new Error('Truncated Zstd content checksum.');
+      pos += 4;
+    }
+    offset = pos;
   }
 
+  if (frames === 0) throw new Error('No valid Zstd frames found.');
   return { frames, declaredTotalBytes };
 }
 

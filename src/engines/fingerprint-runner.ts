@@ -5,9 +5,10 @@ import type {
   FingerprintRun,
   FingerprintRunItem,
   FingerprintSampleRecord,
+  TokenUsage,
   TokenizerProbeSummary,
 } from '../types.ts';
-import { callMagpieGateway } from '../magpie/gateway.ts';
+import { callMagpieGateway, estimateCostUsd } from '../magpie/gateway.ts';
 import { sumUsage } from './pelican.ts';
 import { generateChallenges } from './dubias/challenge.js';
 import { parseNumbers } from './dubias/fingerprint-core.js';
@@ -28,17 +29,26 @@ import type { EventStreamHub } from '../service/event-stream.ts';
 const EARLY_STOP_GRACE_MS = 1_500;
 const FINGERPRINT_SAMPLE_BUDGET_CHARS = 4 * 1024 * 1024;
 
-function detectPromptLanguage(prompt: string): string {
-  if (/[\u4e00-\u9fff]/.test(prompt)) return 'zh';
+/**
+ * Accurately classifies all 11 Dubias challenge languages without letting generic French diacritics
+ * swallow German, Spanish, Portuguese, Italian, or Vietnamese prompts.
+ */
+export function detectPromptLanguage(prompt: string): string {
   if (/[\u3040-\u30ff]/.test(prompt)) return 'ja';
   if (/[\uac00-\ud7af]/.test(prompt)) return 'ko';
+  if (/[\u4e00-\u9fff]/.test(prompt)) return 'zh';
   if (/[\u0400-\u04ff]/.test(prompt)) return 'ru';
   if (/[\u0600-\u06ff]/.test(prompt)) return 'ar';
   if (/[\u0900-\u097f]/.test(prompt)) return 'hi';
-  if (/[àâçéèêëîïôûùüÿœ]/i.test(prompt)) return 'fr';
-  if (/[äöüß]/i.test(prompt)) return 'de';
-  if (/[ñ¿¡]/i.test(prompt)) return 'es';
-  if (/[ăâđêôơư]/i.test(prompt)) return 'vi';
+  // Vietnamese has unique tone/vowel diacritics (ă, đ, ơ, ư, ệ, ố, ầ, ...)
+  if (/[ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỷỹ]/i.test(prompt) && /\b(?:số|nguyên|chọn|không)\b/i.test(prompt)) {
+    return 'vi';
+  }
+  if (/[äöüß]/i.test(prompt) || /\b(?:ganze|zahlen|wähle|nicht)\b/i.test(prompt)) return 'de';
+  if (/[ãõ]/i.test(prompt) || /\b(?:inteiros|escolha|sequência|padrão)\b/i.test(prompt)) return 'pt';
+  if (/[ñ¿¡]/i.test(prompt) || /\b(?:enteros|elige|secuencia|patrón)\b/i.test(prompt)) return 'es';
+  if (/\b(?:interi|scegli|numeri|sequenza|senza)\b/i.test(prompt)) return 'it';
+  if (/[àâçéèêëîïôûùüÿœ]/i.test(prompt) || /\b(?:entiers|choisis|nombres)\b/i.test(prompt)) return 'fr';
   return 'en';
 }
 
@@ -81,9 +91,16 @@ function computeSequenceDiagnostics(numbers: number[]): {
   return { lag1Autocorr, adjacentSmallStepRatio, gap13SmallStepRatio };
 }
 
+export interface TokenizerProbeExecutionResult {
+  summary: TokenizerProbeSummary;
+  usage: TokenUsage;
+  latencyMs: number;
+}
+
 /**
  * Runs Dubias Differential Tokenizer Active-Learning Probe (11-13 tiny requests)
  * using only gateway-reported input token counts (`usage.promptTokens`).
+ * Omits `temperature` and non-Anthropic `maxTokens` for broad compatibility with reasoning/Responses models.
  */
 export async function runDifferentialTokenizerProbe(opts: {
   gatewayUrl: string;
@@ -93,11 +110,14 @@ export async function runDifferentialTokenizerProbe(opts: {
   store?: LabStore;
   maximumProbes?: number;
   signal?: AbortSignal;
-}): Promise<TokenizerProbeSummary> {
+}): Promise<TokenizerProbeExecutionResult> {
   const maxProbes = opts.maximumProbes ?? TOKENIZER_MODEL.maximumProbes;
   const textById = new Map(opts.bank.probes.map((p) => [p.id, p.text]));
   const asked = new Set<string>();
   const observations: TokenizerObservation[] = [];
+  const usages: TokenUsage[] = [];
+  const startedAt = Date.now();
+  const useStream = opts.target.protocol === 'responses';
 
   const askOne = async (probeId: string | null) => {
     const probeText = probeId === null ? '' : textById.get(probeId);
@@ -110,13 +130,12 @@ export async function runDifferentialTokenizerProbe(opts: {
       apiKey: opts.apiKey,
       target: opts.target,
       messages: [{ role: 'user', content: wrapped }],
-      stream: false,
-      maxTokens: 16,
-      temperature: 0,
+      stream: useStream,
       timeoutMs: 45_000,
       signal: opts.signal,
     });
 
+    usages.push(res.usage);
     if (opts.store) {
       await opts.store.recordUsage(
         opts.target.provider,
@@ -138,7 +157,6 @@ export async function runDifferentialTokenizerProbe(opts: {
   };
 
   try {
-    // Baseline #1 + initial active-learning batch
     await askOne(null);
     const firstBatch = nextProbes(opts.bank, null, asked, Math.min(3, maxProbes));
     await Promise.all(firstBatch.map((id) => askOne(id)));
@@ -151,7 +169,6 @@ export async function runDifferentialTokenizerProbe(opts: {
       posterior = tokenizerPosterior(opts.bank, observations);
     }
 
-    // Baseline #2 to detect hidden varying system-prompt injection
     await askOne(null);
     const baselines = observations.filter((o) => o.probe === null).map((o) => o.tokens);
     const baselineDrift = new Set(baselines).size > 1;
@@ -159,12 +176,16 @@ export async function runDifferentialTokenizerProbe(opts: {
 
     if (!posterior || posterior.answered === 0) {
       return {
-        status: 'error',
-        answeredProbes: 0,
-        baselineDrift,
-        verdict: null,
-        topClasses: [],
-        error: '分词器探测未获得有效观测样本。',
+        summary: {
+          status: 'error',
+          answeredProbes: 0,
+          baselineDrift,
+          verdict: null,
+          topClasses: [],
+          error: '分词器探测未获得有效观测样本。',
+        },
+        usage: sumUsage(usages),
+        latencyMs: Date.now() - startedAt,
       };
     }
 
@@ -191,36 +212,51 @@ export async function runDifferentialTokenizerProbe(opts: {
       };
     });
 
+    const isUnknown = v.kind === 'unknown';
     return {
-      status: 'done',
-      answeredProbes: posterior.answered,
-      baselineDrift,
-      verdict: {
-        status: mappedStatus,
-        claimedModel: opts.target.model,
-        expectedClass: v.claim?.expected?.[0] ?? null,
-        topClass: v.top.id,
-        topLab: topMeta?.lab_name,
-        topSeries: topMeta?.series_zh || topMeta?.series,
-        topProbability: Math.round(v.confidence * 1000) / 1000,
-        unknownProbability: Math.round(posterior.unknown * 1000) / 1000,
-        relatedProbability: Math.round(v.top.related * 1000) / 1000,
-        note: baselineDrift
-          ? '检测到首尾基准输入 token 不一致，上游可能注入了动态变化内容。'
-          : v.kind === 'unknown'
-            ? '未命中 62 类开源分词器（可能为闭源专用分词器或未收录家族）。'
-            : undefined,
+      summary: {
+        status: 'done',
+        answeredProbes: posterior.answered,
+        baselineDrift,
+        verdict: {
+          status: mappedStatus,
+          verdictKind: v.kind,
+          claimedModel: opts.target.model,
+          expectedClass: v.claim?.expected?.[0] ?? null,
+          topClass: isUnknown ? 'unknown' : v.top.id,
+          closestClass: v.top.id,
+          topLab: isUnknown ? 'Closed / Unlisted' : topMeta?.lab_name,
+          topSeries: isUnknown
+            ? '未收录 / 闭源专用分词器'
+            : v.kind === 'related'
+              ? `${topMeta?.series_zh || topMeta?.series || v.top.id}（近亲变体）`
+              : topMeta?.series_zh || topMeta?.series,
+          topProbability: Math.round(v.confidence * 1000) / 1000,
+          unknownProbability: Math.round(posterior.unknown * 1000) / 1000,
+          relatedProbability: Math.round(v.top.related * 1000) / 1000,
+          note: baselineDrift
+            ? '检测到首尾基准输入 token 不一致，上游可能注入了动态变化内容。'
+            : isUnknown
+              ? `未命中 62 类开源分词器（最近开源参考：${topMeta?.series_zh || v.top.id}）。`
+              : undefined,
+        },
+        topClasses,
       },
-      topClasses,
+      usage: sumUsage(usages),
+      latencyMs: Date.now() - startedAt,
     };
   } catch (err) {
     return {
-      status: 'error',
-      answeredProbes: observations.filter((o) => o.probe !== null).length,
-      baselineDrift: false,
-      verdict: null,
-      topClasses: [],
-      error: (err as Error).message,
+      summary: {
+        status: 'error',
+        answeredProbes: observations.filter((o) => o.probe !== null).length,
+        baselineDrift: false,
+        verdict: null,
+        topClasses: [],
+        error: (err as Error).message,
+      },
+      usage: sumUsage(usages),
+      latencyMs: Date.now() - startedAt,
     };
   }
 }
@@ -237,31 +273,35 @@ export interface ExecuteFingerprintOptions {
   earlyStop?: boolean;
   includeTokenizer?: boolean;
   planId?: string;
+  existingRun?: FingerprintRun;
   signal?: AbortSignal;
 }
 
-export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Promise<FingerprintRun> {
-  const snapshot: LoadedFingerprintSnapshot = await opts.bankManager.loadSnapshot(opts.snapshotSha256);
-  const tokenizerBank = opts.includeTokenizer ? await opts.bankManager.loadTokenizerBank() : null;
-  const strictMode = Boolean(opts.strictMode);
-  const earlyStop = strictMode ? false : opts.earlyStop !== false;
-
-  const run: FingerprintRun = {
+export function createPendingFingerprintRun(params: {
+  targets: AccountTarget[];
+  snapshotSha256: string;
+  snapshotBuiltAt: string;
+  strictMode: boolean;
+  earlyStop: boolean;
+  includeTokenizer: boolean;
+  planId?: string;
+}): FingerprintRun {
+  return {
     id: `fp-${Date.now()}-${randomBytes(4).toString('hex')}`,
     module: 'fingerprint',
     createdAt: new Date().toISOString(),
-    planId: opts.planId,
-    strictMode,
-    earlyStop,
-    includeTokenizer: Boolean(opts.includeTokenizer),
-    snapshotSha256: snapshot.meta.sha256,
-    items: opts.targets.map((target, idx) => ({
+    planId: params.planId,
+    strictMode: params.strictMode,
+    earlyStop: params.earlyStop,
+    includeTokenizer: params.includeTokenizer,
+    snapshotSha256: params.snapshotSha256,
+    items: params.targets.map((target, idx) => ({
       id: `fpitem-${idx + 1}-${randomBytes(3).toString('hex')}`,
       target,
       status: 'pending',
       decision: 'unscorable',
-      snapshotSha256: snapshot.meta.sha256,
-      snapshotBuiltAt: snapshot.meta.builtAt,
+      snapshotSha256: params.snapshotSha256,
+      snapshotBuiltAt: params.snapshotBuiltAt,
       topCandidate: null,
       candidates: [],
       samples: [],
@@ -275,6 +315,25 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
       latencyMs: 0,
     })),
   };
+}
+
+export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Promise<FingerprintRun> {
+  const snapshot: LoadedFingerprintSnapshot = await opts.bankManager.loadSnapshot(opts.snapshotSha256);
+  const tokenizerBank = opts.includeTokenizer ? await opts.bankManager.loadTokenizerBank() : null;
+  const strictMode = Boolean(opts.strictMode);
+  const earlyStop = strictMode ? false : opts.earlyStop !== false;
+
+  const run: FingerprintRun =
+    opts.existingRun ||
+    createPendingFingerprintRun({
+      targets: opts.targets,
+      snapshotSha256: snapshot.meta.sha256,
+      snapshotBuiltAt: snapshot.meta.builtAt,
+      strictMode,
+      earlyStop,
+      includeTokenizer: Boolean(opts.includeTokenizer),
+      planId: opts.planId,
+    });
 
   await opts.store.upsertRun(run);
   opts.events.emit('run:update', { runId: run.id, module: 'fingerprint', run }, `run:${run.id}`);
@@ -310,7 +369,6 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
           onTextDelta: earlyStop
             ? (_delta, accumulated, controls) => {
                 if (graceTimer) return;
-                // Quick lightweight pre-check before full parseNumbers
                 if (accumulated.length >= ch.expected_count * 2) {
                   const nums = parseNumbers(accumulated);
                   if (nums.length >= ch.expected_count) {
@@ -321,6 +379,19 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
             : undefined,
         });
         if (graceTimer) clearTimeout(graceTimer);
+
+        // If earlyStop aborted before the final usage SSE chunk arrived, estimate tokens so ledger stays realistic
+        let sampleUsage = res.usage;
+        if (res.truncatedEarly && sampleUsage.totalTokens === 0 && res.text.length > 0) {
+          const estPrompt = Math.max(40, Math.ceil(ch.prompt.length / 3.5));
+          const estComp = Math.max(1, Math.ceil((res.text.length + res.reasoningText.length) / 3.5));
+          sampleUsage = {
+            promptTokens: estPrompt,
+            completionTokens: estComp,
+            totalTokens: estPrompt + estComp,
+            estimatedCostUsd: estimateCostUsd(estPrompt, estComp, item.target.pricing),
+          };
+        }
 
         const parsed = parseNumbers(res.text);
         const minReq = Math.max(80, Math.ceil(0.55 * ch.expected_count));
@@ -345,7 +416,7 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
           truncatedEarly: res.truncatedEarly,
           latencyMs: res.latencyMs,
           routeVerification: res.routeVerification,
-          usage: res.usage,
+          usage: sampleUsage,
           diagnostics: {
             hasNegativeOrDecimal: hasSuspiciousNegativeOrDecimal(res.text),
             ...diag,
@@ -356,10 +427,11 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
           item.target.provider,
           item.target.accountLabel,
           item.target.model,
-          res.usage,
+          sampleUsage,
         );
       } catch (err) {
         if (graceTimer) clearTimeout(graceTimer);
+        if (opts.signal?.aborted) break;
         outputs.push({ text: '', expected_count: ch.expected_count });
         sampleRecords.push({
           index: i + 1,
@@ -387,11 +459,20 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
       opts.events.emit('run:update', { runId: run.id, module: 'fingerprint', run }, `run:${run.id}`);
     }
 
-    // Strict route-mismatch refusal (do not score polluted routes!)
+    if (opts.signal?.aborted) {
+      item.status = 'aborted';
+      item.note = '任务已手动取消或进入免打扰时段中止。';
+      await opts.store.upsertRun(run);
+      opts.events.emit('run:update', { runId: run.id, module: 'fingerprint', run }, `run:${run.id}`);
+      return;
+    }
+
+    const allSamplesErrored = sampleRecords.length > 0 && sampleRecords.every((s) => Boolean(s.error));
+
     if (routeViolated) {
       item.decision = 'route_rejected';
-      item.note = '网关路由核验发现目标模型/账号漂移，按防污染规则拒绝出具指纹排名。';
-    } else if (sampleRecords.every((s) => Boolean(s.error))) {
+      item.note = '网关路由核验发现目标模型/账号漂移，按防污染规则拒绝出具指纹排名，并已跳过计费分词器探测。';
+    } else if (allSamplesErrored) {
       item.decision = 'error';
       item.error = sampleRecords[0]?.error || '全部指纹采样失败';
     } else {
@@ -406,8 +487,7 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
         familyName: r.family_name || r.family,
         score: Math.round(r.score * 1000) / 1000,
         probability: r.probability === null ? null : Math.round(r.probability * 10000) / 10000,
-        frequencyRank: idx + 1,
-        positionalRank: idx + 1,
+        rank: idx + 1,
       }));
 
       item.candidates = candidates;
@@ -427,9 +507,9 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
       }
     }
 
-    // Independent second verification dimension: Dubias Differential Tokenizer Probe
-    if (tokenizerBank && !opts.signal?.aborted) {
-      item.tokenizerProbe = await runDifferentialTokenizerProbe({
+    // Only run billable tokenizer probe when route is clean and fingerprint sampling didn't completely fail
+    if (tokenizerBank && !routeViolated && !allSamplesErrored && !opts.signal?.aborted) {
+      const tokRes = await runDifferentialTokenizerProbe({
         gatewayUrl: opts.gatewayUrl,
         apiKey: opts.apiKey,
         target: item.target,
@@ -437,15 +517,22 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
         store: opts.store,
         signal: opts.signal,
       });
+      item.tokenizerProbe = tokRes.summary;
+      item.usage = sumUsage([...sampleRecords.map((s) => s.usage), tokRes.usage]);
+      item.latencyMs = totalLatency + tokRes.latencyMs;
     }
 
-    item.status = item.decision === 'error' ? 'error' : 'done';
+    item.status = opts.signal?.aborted ? 'aborted' : item.decision === 'error' ? 'error' : 'done';
     await opts.store.upsertRun(run);
     opts.events.emit('run:update', { runId: run.id, module: 'fingerprint', run }, `run:${run.id}`);
   };
 
   for (const item of run.items) {
-    if (opts.signal?.aborted) break;
+    if (opts.signal?.aborted) {
+      item.status = 'aborted';
+      await opts.store.upsertRun(run);
+      continue;
+    }
     await runTarget(item);
   }
 

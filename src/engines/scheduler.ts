@@ -129,43 +129,105 @@ export function computeDeterministicRestDayMinutes(
   return Array.from(new Set(picked)).sort((a, b) => a - b);
 }
 
+function firstAvailableTimeOnDay(dayStart: Date, quiet?: QuietWindowConfig): Date | null {
+  const probe = new Date(dayStart);
+  for (let m = 0; m < 1440; m += 5) {
+    probe.setHours(Math.floor(m / 60), m % 60, 0, 0);
+    if (!isInsideQuietWindow(probe, quiet)) {
+      return new Date(probe);
+    }
+  }
+  return null;
+}
+
 /**
  * Computes next future execution time for a plan, never catching up missed historical cycles.
+ * On rest days:
+ *   - If restDaySamples === 0, skips rest days completely until the first non-quiet slot of the next workday.
+ *   - If restDaySamples > 0, strictly follows deterministic rest-day slots and NEVER falls back to workday frequency!
  */
 export function computeNextScheduledTime(plan: MonitorPlan, now = new Date()): Date {
   const minInterval = Math.max(60, Math.floor(plan.intervalMinutes || 60));
   const jitter = Math.max(0, Math.min(15, Math.floor(plan.jitterMinutes || 0)));
 
-  // Deterministic jitter per plan + hour bucket
   const seedKey = `${plan.id}@${formatLocalDate(now)}:${now.getHours()}`;
   const hash = createHash('sha256').update(seedKey).digest();
   const jitterDelta = jitter > 0 ? (hash[0] % (jitter * 2 + 1)) - jitter : 0;
 
-  // On rest days with restDaySamples > 0, use deterministic rest-day schedule
-  if (isRestDay(now, plan.holidayRegion) && plan.restDaySamples > 0) {
-    const todayStr = formatLocalDate(now);
-    const curMin = now.getHours() * 60 + now.getMinutes();
-    const todaySlots = computeDeterministicRestDayMinutes(
-      plan.id,
-      todayStr,
-      plan.quietWindow,
-      plan.restDaySamples,
-    );
-    const nextToday = todaySlots.find((m) => m > curMin);
-    if (nextToday !== undefined) {
-      const target = new Date(now);
-      target.setHours(Math.floor(nextToday / 60), nextToday % 60, 0, 0);
-      return target;
+  const findNextSlotFromFutureDay = (startDayOffset: number): Date => {
+    for (let d = startDayOffset; d <= startDayOffset + 31; d++) {
+      const day = new Date(now);
+      day.setDate(day.getDate() + d);
+      day.setHours(0, 0, 0, 0);
+      const dayStr = formatLocalDate(day);
+      if (isRestDay(day, plan.holidayRegion)) {
+        if (plan.restDaySamples > 0) {
+          const slots = computeDeterministicRestDayMinutes(
+            plan.id,
+            dayStr,
+            plan.quietWindow,
+            plan.restDaySamples,
+          );
+          if (slots.length > 0) {
+            day.setHours(Math.floor(slots[0] / 60), slots[0] % 60, 0, 0);
+            return day;
+          }
+        }
+        continue;
+      }
+      const firstWork = firstAvailableTimeOnDay(day, plan.quietWindow);
+      if (firstWork) return firstWork;
     }
+    return new Date(now.getTime() + minInterval * 60_000);
+  };
+
+  if (isRestDay(now, plan.holidayRegion)) {
+    if (plan.restDaySamples > 0) {
+      const todayStr = formatLocalDate(now);
+      const curMin = now.getHours() * 60 + now.getMinutes();
+      const todaySlots = computeDeterministicRestDayMinutes(
+        plan.id,
+        todayStr,
+        plan.quietWindow,
+        plan.restDaySamples,
+      );
+      const nextToday = todaySlots.find((m) => m > curMin);
+      if (nextToday !== undefined) {
+        const target = new Date(now);
+        target.setHours(Math.floor(nextToday / 60), nextToday % 60, 0, 0);
+        return target;
+      }
+    }
+    return findNextSlotFromFutureDay(1);
   }
 
   let candidate = new Date(now.getTime() + Math.max(60, minInterval + jitterDelta) * 60_000);
-  // Advance past quiet window if landing inside one
   let guard = 0;
   while (isInsideQuietWindow(candidate, plan.quietWindow) && guard < 1440) {
     candidate = new Date(candidate.getTime() + 5 * 60_000);
     guard += 5;
   }
+
+  // If advancing crossed midnight into a rest day, obey rest-day rules for that day
+  if (isRestDay(candidate, plan.holidayRegion)) {
+    const dayStr = formatLocalDate(candidate);
+    if (plan.restDaySamples > 0) {
+      const slots = computeDeterministicRestDayMinutes(
+        plan.id,
+        dayStr,
+        plan.quietWindow,
+        plan.restDaySamples,
+      );
+      const candMin = candidate.getHours() * 60 + candidate.getMinutes();
+      const slot = slots.find((m) => m >= candMin);
+      if (slot !== undefined) {
+        candidate.setHours(Math.floor(slot / 60), slot % 60, 0, 0);
+        return candidate;
+      }
+    }
+    return findNextSlotFromFutureDay(formatLocalDate(candidate) === formatLocalDate(now) ? 1 : 2);
+  }
+
   return candidate;
 }
 
@@ -317,6 +379,7 @@ export class MonitorScheduler {
                 frames: cap.frames,
                 captureMode: 'headless-cdp',
                 audit: item.audit,
+                store: this.deps.store,
                 signal: controller.signal,
               });
               await this.deps.store.upsertRun(run);

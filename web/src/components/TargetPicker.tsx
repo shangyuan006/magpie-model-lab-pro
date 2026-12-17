@@ -1,22 +1,30 @@
-import { useMemo, useState } from 'react';
-import type { AccountTarget } from '../../../src/types.ts';
+import { useEffect, useMemo, useState } from 'react';
+import type { AccountTarget, ProtocolMode } from '../../../src/types.ts';
 import { maskAccountName } from '../magpie-bridge.ts';
 
 interface TargetPickerProps {
   targets: AccountTarget[];
   selectedIds: string[];
+  protocolOverrides: Record<string, ProtocolMode>;
+  onToggleProtocol: (targetId: string, next: ProtocolMode) => void;
   onToggle: (id: string) => void;
   onSelectAllVisible: (ids: string[]) => void;
   onClear: () => void;
   onRefresh: () => void;
   masked: boolean;
-  initialProvider?: string;
+  providerFilter: string;
+  onProviderFilterChange: (provider: string) => void;
   warnings: string[];
 }
 
 export function TargetPicker(props: TargetPickerProps) {
-  const [providerFilter, setProviderFilter] = useState(props.initialProvider || '');
   const [query, setQuery] = useState('');
+  const [localProvider, setLocalProvider] = useState(props.providerFilter);
+
+  // React to live Magpie provider menu actions even under keepAlive: true
+  useEffect(() => {
+    setLocalProvider(props.providerFilter);
+  }, [props.providerFilter]);
 
   const providers = useMemo(
     () => Array.from(new Set(props.targets.map((t) => t.provider))).sort(),
@@ -26,11 +34,11 @@ export function TargetPicker(props: TargetPickerProps) {
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     return props.targets.filter((t) => {
-      if (providerFilter && t.provider !== providerFilter) return false;
+      if (localProvider && t.provider !== localProvider) return false;
       if (!q) return true;
       return `${t.provider} ${t.accountLabel} ${t.model}`.toLowerCase().includes(q);
     });
-  }, [props.targets, providerFilter, query]);
+  }, [props.targets, localProvider, query]);
 
   const selectedSet = useMemo(() => new Set(props.selectedIds), [props.selectedIds]);
 
@@ -52,8 +60,11 @@ export function TargetPicker(props: TargetPickerProps) {
         />
         <select
           className="select"
-          value={providerFilter}
-          onChange={(e) => setProviderFilter(e.target.value)}
+          value={localProvider}
+          onChange={(e) => {
+            setLocalProvider(e.target.value);
+            props.onProviderFilterChange(e.target.value);
+          }}
         >
           <option value="">全部本地供应商（已过滤 Remote/聚合组）</option>
           {providers.map((p) => (
@@ -87,8 +98,9 @@ export function TargetPicker(props: TargetPickerProps) {
         ) : (
           visible.map((t) => {
             const checked = selectedSet.has(t.id);
+            const activeProtocol = props.protocolOverrides[t.id] || t.protocol;
             return (
-              <label key={t.id} className={`target-item ${checked ? 'selected' : ''}`}>
+              <div key={t.id} className={`target-item ${checked ? 'selected' : ''}`}>
                 <input
                   type="checkbox"
                   checked={checked}
@@ -96,12 +108,27 @@ export function TargetPicker(props: TargetPickerProps) {
                   style={{ marginTop: 3 }}
                 />
                 <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontWeight: 600, wordBreak: 'break-all' }}>{t.model}</div>
+                  <div
+                    style={{ fontWeight: 600, wordBreak: 'break-all', cursor: 'pointer' }}
+                    onClick={() => props.onToggle(t.id)}
+                  >
+                    {t.model}
+                  </div>
                   <div className="muted">
                     {t.providerLabel} · {maskAccountName(t.accountLabel, props.masked)}
                   </div>
                   <div className="row" style={{ marginTop: 4, gap: 4 }}>
-                    <span className="badge">{t.protocol}</span>
+                    <button
+                      type="button"
+                      className="badge"
+                      style={{ cursor: 'pointer' }}
+                      title="点击切换 chat / responses 协议"
+                      onClick={() =>
+                        props.onToggleProtocol(t.id, activeProtocol === 'chat' ? 'responses' : 'chat')
+                      }
+                    >
+                      {activeProtocol} ⇄
+                    </button>
                     {t.pricing ? (
                       <span className="badge">
                         ${t.pricing.inputPer1M}/${t.pricing.outputPer1M}
@@ -111,7 +138,7 @@ export function TargetPicker(props: TargetPickerProps) {
                     )}
                   </div>
                 </div>
-              </label>
+              </div>
             );
           })
         )}

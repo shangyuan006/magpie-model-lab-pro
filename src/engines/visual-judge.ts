@@ -11,6 +11,7 @@ import type {
   VisualJudgeResult,
 } from '../types.ts';
 import { callMagpieGateway, type GatewayContentPart } from '../magpie/gateway.ts';
+import type { LabStore } from '../storage/store.ts';
 
 /**
  * Checks whether a candidate judge model belongs to the same model identity as the evaluated model
@@ -53,7 +54,7 @@ export function computeFrameMotionScore(frameDataUrls: string[]): {
     const b = buffers[i];
     const minLen = Math.min(a.length, b.length);
     const maxLen = Math.max(a.length, b.length, 1);
-    let diffBytes = Math.abs(a.length - b.length);
+    const diffBytes = Math.abs(a.length - b.length);
     const step = Math.max(1, Math.floor(minLen / 4096));
     let sampled = 0;
     let sampledDiff = 0;
@@ -74,6 +75,7 @@ export function computeFrameMotionScore(frameDataUrls: string[]): {
 
 /**
  * Applies PelicanBench-inspired 25/25/20/15/15 rubric scoring with critical-item caps.
+ * Guarantees `cappedTotal <= sum(dimensions)` after dimension-level caps are applied.
  */
 export function applyVisualJudgeRubric(params: {
   rawDimensions: Partial<VisualJudgeDimensions>;
@@ -105,29 +107,36 @@ export function applyVisualJudgeRubric(params: {
     dimensions.scenePromptAdherence +
     dimensions.aestheticCraft;
 
-  let cappedTotal = rawTotal;
+  let ceiling = 100;
   const capReasons: string[] = [];
 
   if (!params.motionDetected) {
-    if (dimensions.motionQuality > 4) dimensions.motionQuality = 4;
-    if (cappedTotal > 55) {
-      cappedTotal = 55;
-      capReasons.push('未检测到帧间运动变化，总分封顶 55');
+    if (dimensions.motionQuality > 4) {
+      dimensions.motionQuality = 4;
     }
+    ceiling = Math.min(ceiling, 55);
+    capReasons.push('未检测到帧间运动变化，动效≤4且总分封顶 55');
   }
   if (params.audit && !params.audit.hasChallengeCode) {
-    if (dimensions.scenePromptAdherence > 5) dimensions.scenePromptAdherence = 5;
-    if (cappedTotal > 65) {
-      cappedTotal = 65;
-      capReasons.push('缺少 6 位防背题校验码，总分封顶 65');
+    if (dimensions.scenePromptAdherence > 5) {
+      dimensions.scenePromptAdherence = 5;
     }
+    ceiling = Math.min(ceiling, 65);
+    capReasons.push('缺少 6 位防背题校验码，场景口令≤5且总分封顶 65');
   }
   if (dimensions.pelicanAnatomy < 8 || dimensions.bicycleMechanics < 8) {
-    if (cappedTotal > 45) {
-      cappedTotal = 45;
-      capReasons.push('鹈鹕主体或自行车结构严重缺失（关键项 < 8），总分封顶 45');
-    }
+    ceiling = Math.min(ceiling, 45);
+    capReasons.push('鹈鹕主体或自行车结构严重缺失（关键项 < 8），总分封顶 45');
   }
+
+  const adjustedSum =
+    dimensions.pelicanAnatomy +
+    dimensions.bicycleMechanics +
+    dimensions.motionQuality +
+    dimensions.scenePromptAdherence +
+    dimensions.aestheticCraft;
+
+  const cappedTotal = Math.min(adjustedSum, ceiling);
 
   return { dimensions, rawTotal, cappedTotal, capReasons };
 }
@@ -163,9 +172,59 @@ export function detectHeadlessChromeBinary(env: NodeJS.ProcessEnv = process.env)
   return null;
 }
 
+interface CdpTransport {
+  send(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<Record<string, unknown>>;
+  close(): void;
+}
+
+async function runCdpCaptureSequence(
+  transport: CdpTransport,
+  htmlDoc: string,
+  frameCount: number,
+): Promise<string[]> {
+  const { targetId } = (await transport.send('Target.createTarget', { url: 'about:blank' })) as { targetId: string };
+  const { sessionId } = (await transport.send('Target.attachToTarget', { targetId, flatten: true })) as { sessionId: string };
+  await transport.send('Page.enable', {}, sessionId);
+  await transport.send('Network.enable', {}, sessionId);
+  // Block all external HTTP(S) network requests cleanly WITHOUT hanging Fetch.requestPaused!
+  await transport.send('Network.setBlockedURLs', { urls: ['http://*', 'https://*'] }, sessionId);
+  await transport.send(
+    'Emulation.setDeviceMetricsOverride',
+    { width: 800, height: 500, deviceScaleFactor: 1, mobile: false },
+    sessionId,
+  );
+
+  const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(htmlDoc)}`;
+  await transport.send('Page.navigate', { url: dataUrl }, sessionId);
+  await new Promise((r) => setTimeout(r, 350));
+
+  const frames: string[] = [];
+  for (let i = 0; i < frameCount; i++) {
+    const tSec = i * 0.4;
+    await transport.send(
+      'Runtime.evaluate',
+      {
+        expression: `(() => {
+          document.querySelectorAll('svg').forEach(s => { try { s.pauseAnimations?.(); s.setCurrentTime?.(${tSec}); } catch {} });
+          document.getAnimations?.().forEach(a => { try { a.pause(); a.currentTime = ${tSec * 1000}; } catch {} });
+        })()`,
+      },
+      sessionId,
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    const shot = (await transport.send('Page.captureScreenshot', { format: 'png' }, sessionId)) as { data?: string };
+    if (shot.data) {
+      frames.push(`data:image/png;base64,${shot.data}`);
+    }
+  }
+  return frames;
+}
+
 /**
- * Optional server-side headless Chrome CDP virtual-clock 6-frame capture (used for background cron
- * when Chrome/Chromium is available; cleanly returns available=false in headless Docker without Chrome).
+ * Cross-platform headless Chrome/Edge CDP 6-frame capture:
+ * - Linux/macOS: uses --remote-debugging-pipe (FD 3/4)
+ * - Windows: uses --remote-debugging-port=0 + local DevTools WebSocket
+ * Always binds child error/exit handlers so spawn errors NEVER crash the shared Magpie Bun host.
  */
 export async function captureFramesHeadlessCdp(
   htmlDoc: string,
@@ -180,7 +239,140 @@ export async function captureFramesHeadlessCdp(
     };
   }
 
+  if (process.platform === 'win32') {
+    return captureViaDebugPortWebSocket(chromePath, htmlDoc, frameCount);
+  }
+  return captureViaDebugPipe(chromePath, htmlDoc, frameCount);
+}
+
+async function captureViaDebugPortWebSocket(
+  chromePath: string,
+  htmlDoc: string,
+  frameCount: number,
+): Promise<{ available: boolean; frames: string[]; reason?: string }> {
   return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (res: { available: boolean; frames: string[]; reason?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill();
+      } catch {
+        // Ignore
+      }
+      resolvePromise(res);
+    };
+
+    const child = spawn(
+      chromePath,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--no-sandbox',
+        '--disable-dev-shm-usage',
+        '--remote-debugging-port=0',
+        '--window-size=800,500',
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+
+    const timer = setTimeout(() => {
+      finish({ available: true, frames: [], reason: '无头 Chrome 抽帧超时（25s）。' });
+    }, 25_000);
+
+    child.on('error', (err) => {
+      finish({ available: false, frames: [], reason: `无法启动无头浏览器：${err.message}` });
+    });
+    child.on('exit', (code) => {
+      if (!settled) {
+        finish({ available: true, frames: [], reason: `无头浏览器提前退出（code=${code}）。` });
+      }
+    });
+
+    let stderrBuf = '';
+    let connected = false;
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (connected || settled) return;
+      stderrBuf += chunk.toString('utf8');
+      const match = stderrBuf.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\s]+)/);
+      if (!match) return;
+      connected = true;
+
+      const wsUrl = match[1];
+      const ws = new WebSocket(wsUrl);
+      let nextId = 1;
+      const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+
+      const transport: CdpTransport = {
+        send: (method, params = {}, sessionId) =>
+          new Promise((res, rej) => {
+            const id = nextId++;
+            pending.set(id, { resolve: res, reject: rej });
+            ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
+          }),
+        close: () => {
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+        },
+      };
+
+      ws.addEventListener('message', (evt) => {
+        try {
+          const msg = JSON.parse(String(evt.data)) as { id?: number; result?: Record<string, unknown>; error?: { message?: string } };
+          if (msg.id && pending.has(msg.id)) {
+            const p = pending.get(msg.id)!;
+            pending.delete(msg.id);
+            if (msg.error) p.reject(new Error(msg.error.message || 'CDP error'));
+            else p.resolve(msg.result || {});
+          }
+        } catch {
+          // Ignore
+        }
+      });
+
+      ws.addEventListener('error', () => {
+        finish({ available: true, frames: [], reason: '无头浏览器 DevTools WebSocket 连接失败。' });
+      });
+
+      ws.addEventListener('open', () => {
+        runCdpCaptureSequence(transport, htmlDoc, frameCount)
+          .then((frames) => {
+            transport.close();
+            finish({ available: true, frames });
+          })
+          .catch((err) => {
+            transport.close();
+            finish({ available: true, frames: [], reason: (err as Error).message });
+          });
+      });
+    });
+  });
+}
+
+async function captureViaDebugPipe(
+  chromePath: string,
+  htmlDoc: string,
+  frameCount: number,
+): Promise<{ available: boolean; frames: string[]; reason?: string }> {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (res: { available: boolean; frames: string[]; reason?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill();
+      } catch {
+        // Ignore
+      }
+      resolvePromise(res);
+    };
+
     const child = spawn(
       chromePath,
       [
@@ -195,11 +387,23 @@ export async function captureFramesHeadlessCdp(
       { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] },
     );
 
+    const timer = setTimeout(() => {
+      finish({ available: true, frames: [], reason: '无头 Chrome 抽帧超时（25s）。' });
+    }, 25_000);
+
+    child.on('error', (err) => {
+      finish({ available: false, frames: [], reason: `无法启动无头浏览器：${err.message}` });
+    });
+    child.on('exit', (code) => {
+      if (!settled) {
+        finish({ available: true, frames: [], reason: `无头浏览器提前退出（code=${code}）。` });
+      }
+    });
+
     const cdpIn = child.stdio[3] as NodeJS.WritableStream | null;
     const cdpOut = child.stdio[4] as NodeJS.ReadableStream | null;
     if (!cdpIn || !cdpOut) {
-      child.kill();
-      resolvePromise({ available: false, frames: [], reason: '无法打开 Chrome CDP 管道。' });
+      finish({ available: false, frames: [], reason: '无法打开 Chrome CDP 管道。' });
       return;
     }
 
@@ -207,13 +411,16 @@ export async function captureFramesHeadlessCdp(
     const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
     let buf = Buffer.alloc(0);
 
-    const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string) =>
-      new Promise<Record<string, unknown>>((res, rej) => {
-        const id = nextId++;
-        pending.set(id, { resolve: res, reject: rej });
-        const payload = JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params });
-        cdpIn.write(Buffer.concat([Buffer.from(payload, 'utf8'), Buffer.from([0])]));
-      });
+    const transport: CdpTransport = {
+      send: (method, params = {}, sessionId) =>
+        new Promise((res, rej) => {
+          const id = nextId++;
+          pending.set(id, { resolve: res, reject: rej });
+          const payload = JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params });
+          cdpIn.write(Buffer.concat([Buffer.from(payload, 'utf8'), Buffer.from([0])]));
+        }),
+      close: () => {},
+    };
 
     cdpOut.on('data', (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
@@ -236,51 +443,9 @@ export async function captureFramesHeadlessCdp(
       }
     });
 
-    const timeout = setTimeout(() => {
-      child.kill();
-      resolvePromise({ available: true, frames: [], reason: '无头 Chrome 抽帧超时。' });
-    }, 25_000);
-
-    (async () => {
-      try {
-        const { targetId } = (await send('Target.createTarget', { url: 'about:blank' })) as { targetId: string };
-        const { sessionId } = (await send('Target.attachToTarget', { targetId, flatten: true })) as { sessionId: string };
-        await send('Page.enable', {}, sessionId);
-        await send('Emulation.setDeviceMetricsOverride', { width: 800, height: 500, deviceScaleFactor: 1, mobile: false }, sessionId);
-        await send('Fetch.enable', { patterns: [{ urlPattern: 'http://*' }, { urlPattern: 'https://*' }] }, sessionId);
-
-        const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(htmlDoc)}`;
-        await send('Page.navigate', { url: dataUrl }, sessionId);
-        await new Promise((r) => setTimeout(r, 350));
-
-        const frames: string[] = [];
-        for (let i = 0; i < frameCount; i++) {
-          const tSec = i * 0.4;
-          await send(
-            'Runtime.evaluate',
-            {
-              expression: `(() => {
-                document.querySelectorAll('svg').forEach(s => { try { s.pauseAnimations?.(); s.setCurrentTime?.(${tSec}); } catch {} });
-                document.getAnimations?.().forEach(a => { try { a.pause(); a.currentTime = ${tSec * 1000}; } catch {} });
-              })()`,
-            },
-            sessionId,
-          );
-          await new Promise((r) => setTimeout(r, 60));
-          const shot = (await send('Page.captureScreenshot', { format: 'png' }, sessionId)) as { data?: string };
-          if (shot.data) {
-            frames.push(`data:image/png;base64,${shot.data}`);
-          }
-        }
-        clearTimeout(timeout);
-        child.kill();
-        resolvePromise({ available: true, frames });
-      } catch (err) {
-        clearTimeout(timeout);
-        child.kill();
-        resolvePromise({ available: true, frames: [], reason: (err as Error).message });
-      }
-    })();
+    runCdpCaptureSequence(transport, htmlDoc, frameCount)
+      .then((frames) => finish({ available: true, frames }))
+      .catch((err) => finish({ available: true, frames: [], reason: (err as Error).message }));
   });
 }
 
@@ -294,6 +459,7 @@ export interface RunVisualJudgeOptions {
   frames: string[];
   captureMode: 'browser-svg' | 'headless-cdp';
   audit?: PelicanAudit;
+  store?: LabStore;
   signal?: AbortSignal;
 }
 
@@ -339,12 +505,20 @@ export async function runVisualJudge(opts: RunVisualJudgeOptions): Promise<Visua
     apiKey: opts.apiKey,
     target: opts.judgeTarget,
     messages: [{ role: 'user', content }],
-    stream: false,
-    maxTokens: 600,
-    temperature: 0.1,
+    stream: opts.judgeTarget.protocol === 'responses',
+    maxTokens: 1024,
     timeoutMs: 90_000,
     signal: opts.signal,
   });
+
+  if (opts.store) {
+    await opts.store.recordUsage(
+      opts.judgeTarget.provider,
+      opts.judgeTarget.accountLabel,
+      opts.judgeTarget.model,
+      res.usage,
+    );
+  }
 
   const jsonMatch = res.text.match(/\{[\s\S]*\}/);
   if (!jsonMatch) {
@@ -376,8 +550,7 @@ export async function runVisualJudge(opts: RunVisualJudgeOptions): Promise<Visua
 
 /**
  * Statistical degradation detector (PelicanBench verdict rule):
- * Requires >= 3 comparable recent rounds + baseline, flags "degraded" when
- * mean drop >= 15 points AND at least 2/3 of recent rounds dropped >= 15 points below baselineMean.
+ * Only includes completed (`status === 'done'`) items — aborted/partial runs are strictly excluded.
  */
 export function evaluateDegradationVerdicts(runs: LabRun[]): DegradationVerdict[] {
   const series = new Map<
@@ -410,7 +583,7 @@ export function evaluateDegradationVerdicts(runs: LabRun[]): DegradationVerdict[
   for (const run of runs) {
     if (run.module === 'pelican') {
       for (const item of (run as PelicanRun).items) {
-        if (item.visualJudge) {
+        if (item.status === 'done' && item.visualJudge) {
           const targetKey = `${item.target.provider}/${item.target.accountLabel}/${item.target.model}`;
           pushPoint(
             targetKey,
@@ -424,7 +597,7 @@ export function evaluateDegradationVerdicts(runs: LabRun[]): DegradationVerdict[
       }
     } else if (run.module === 'reasoning') {
       for (const item of (run as ReasoningRun).items) {
-        if (item.status === 'done') {
+        if (item.status === 'done' && item.totalCount > 0 && item.answers.length === item.totalCount) {
           const targetKey = `${item.target.provider}/${item.target.accountLabel}/${item.target.model}`;
           pushPoint(
             targetKey,
@@ -460,7 +633,6 @@ export function evaluateDegradationVerdicts(runs: LabRun[]): DegradationVerdict[
       continue;
     }
 
-    // Latest 3 comparable rounds vs preceding baseline window
     const recent = sorted.slice(-3);
     const baseline = sorted.slice(0, -3);
     const baselineMean = avg(baseline.map((p) => p.score));

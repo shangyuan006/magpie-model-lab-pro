@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { AccountTarget, PelicanRun, PelicanRunItem } from '../../../src/types.ts';
 import type { BootstrapPayload, LabApiClient } from '../api.ts';
-import { downloadBlob, maskAccountName } from '../magpie-bridge.ts';
+import { exportBlobSafely, maskAccountName } from '../magpie-bridge.ts';
 import {
   buildSandboxedPreviewDataUrl,
   captureSvgFramesInBrowser,
@@ -12,67 +12,74 @@ import {
 interface PelicanTabProps {
   api: LabApiClient;
   runs: PelicanRun[];
+  activeRunIds: string[];
   scenes: BootstrapPayload['scenes'];
   allTargets: AccountTarget[];
   selectedTargets: AccountTarget[];
+  defaultJudgeTargetId?: string;
+  onDefaultJudgeChange: (targetId: string) => void;
   masked: boolean;
   chromeAvailable: boolean;
   busy: boolean;
-  onRunStart: () => void;
-  onRunEnd: () => void;
   onReload: () => Promise<void>;
   onError: (msg: string) => void;
+  onNotice: (msg: string) => void;
 }
 
 export function PelicanTab(props: PelicanTabProps) {
   const [sceneId, setSceneId] = useState('');
-  const [judgeTargetId, setJudgeTargetId] = useState('');
+  const [judgeTargetId, setJudgeTargetId] = useState(props.defaultJudgeTargetId || '');
   const [previews, setPreviews] = useState<Record<string, { kind: 'svg' | 'html'; code: string }>>({});
   const [exportingKey, setExportingKey] = useState('');
   const [judgingKey, setJudgingKey] = useState('');
-
-  const activeRun = props.runs[0] || null;
+  const [modalExport, setModalExport] = useState<{ filename: string; dataUrl: string } | null>(null);
 
   useEffect(() => {
-    if (!activeRun) return;
-    for (const item of activeRun.items) {
-      if (item.previewId && !previews[item.previewId]) {
-        const pid = item.previewId;
-        props.api
-          .getPreviewPayload(pid)
-          .then((payload) => {
-            setPreviews((prev) => ({ ...prev, [pid]: { kind: payload.kind, code: payload.code } }));
-          })
-          .catch(() => {});
+    if (props.defaultJudgeTargetId && !judgeTargetId) {
+      setJudgeTargetId(props.defaultJudgeTargetId);
+    }
+  }, [props.defaultJudgeTargetId, judgeTargetId]);
+
+  const visibleRuns = props.runs.slice(0, 6);
+
+  // P0-7 fix: fetch preview payloads for ALL visible runs (not just runs[0]!)
+  useEffect(() => {
+    for (const run of visibleRuns) {
+      for (const item of run.items) {
+        if (item.previewId && !previews[item.previewId]) {
+          const pid = item.previewId;
+          props.api
+            .getPreviewPayload(pid)
+            .then((payload) => {
+              setPreviews((prev) =>
+                prev[pid] ? prev : { ...prev, [pid]: { kind: payload.kind, code: payload.code } },
+              );
+            })
+            .catch(() => {});
+        }
       }
     }
-  }, [activeRun, previews, props.api]);
+  }, [visibleRuns, previews, props.api]);
 
   const handleLaunch = async () => {
     if (!props.selectedTargets.length) {
       props.onError('请先在左侧选择至少一个模型目标。');
       return;
     }
-    props.onRunStart();
     try {
       await props.api.runPelican(props.selectedTargets, sceneId || undefined);
       await props.onReload();
     } catch (err) {
       props.onError((err as Error).message);
-    } finally {
-      props.onRunEnd();
     }
   };
 
   const handleRetryFailed = async (run: PelicanRun, itemIds?: string[]) => {
-    props.onRunStart();
     try {
       await props.api.retryPelican(run.id, itemIds);
       await props.onReload();
     } catch (err) {
       props.onError((err as Error).message);
-    } finally {
-      props.onRunEnd();
     }
   };
 
@@ -84,20 +91,18 @@ export function PelicanTab(props: PelicanTabProps) {
     }
     if (!item.previewId) return;
     setJudgingKey(item.id);
-    props.onRunStart();
     try {
       let frames: string[] | undefined;
       let captureMode: 'browser-svg' | 'headless-cdp' = 'browser-svg';
-      const art = previews[item.previewId] || (await props.api.getPreviewPayload(item.previewId));
-      try {
-        frames = await captureSvgFramesInBrowser(art.code, 6);
-        captureMode = 'browser-svg';
-      } catch (browserErr) {
-        if (!props.chromeAvailable) {
-          throw browserErr;
-        }
+      // P0-3 fix: Prefer server headless CDP when Chrome is available (handles arbitrary HTML/CSS/Canvas/SMIL accurately);
+      // fallback cleanly to enhanced browser SMIL+CSS SVG stepper when headless Chrome is unavailable (e.g. Docker).
+      if (props.chromeAvailable) {
         frames = undefined;
         captureMode = 'headless-cdp';
+      } else {
+        const art = previews[item.previewId] || (await props.api.getPreviewPayload(item.previewId));
+        frames = await captureSvgFramesInBrowser(art.code, 6);
+        captureMode = 'browser-svg';
       }
       await props.api.runVisualJudge(run.id, item.id, {
         judgeTarget: judge,
@@ -109,7 +114,6 @@ export function PelicanTab(props: PelicanTabProps) {
       props.onError((err as Error).message);
     } finally {
       setJudgingKey('');
-      props.onRunEnd();
     }
   };
 
@@ -120,7 +124,13 @@ export function PelicanTab(props: PelicanTabProps) {
       const art = previews[item.previewId] || (await props.api.getPreviewPayload(item.previewId));
       const blob =
         format === 'png' ? await exportSvgAsPngBlob(art.code) : await exportSvgAsGifBlob(art.code, 16, 10);
-      downloadBlob(blob, `pelican-${item.target.model.replace(/[^a-z0-9._-]/gi, '_')}.${format}`);
+      const filename = `pelican-${item.target.model.replace(/[^a-z0-9._-]/gi, '_')}.${format}`;
+      const res = await exportBlobSafely(blob, filename);
+      if (res.savedVia === 'magpie') {
+        props.onNotice(`已通过 Magpie 宿主保存 ${filename}`);
+      } else if (res.savedVia === 'modal' && res.dataUrl) {
+        setModalExport({ filename, dataUrl: res.dataUrl });
+      }
     } catch (err) {
       props.onError((err as Error).message);
     } finally {
@@ -135,10 +145,10 @@ export function PelicanTab(props: PelicanTabProps) {
           <div>
             <h3>鹈鹕骑车动画实验室 · 随机场景 + 6 位防背题口令 + 视觉自动评分</h3>
             <div className="muted">
-              作品通过 data:text/html 双重沙箱 iframe 渲染；动图与视觉抽帧在浏览器端完成，Magpie 桌面端与无头 Docker 通用。
+              作品通过 data:text/html 双重沙箱 iframe 渲染；支持异步排队与中途取消；无 Chrome Docker 下自动用前端 SMIL+CSS 步进抽帧。
             </div>
           </div>
-          <button className="btn btn-primary" disabled={props.busy} onClick={handleLaunch}>
+          <button className="btn btn-primary" onClick={handleLaunch}>
             开始鹈鹕评测 ({props.selectedTargets.length})
           </button>
         </div>
@@ -161,7 +171,10 @@ export function PelicanTab(props: PelicanTabProps) {
             <select
               className="select"
               value={judgeTargetId}
-              onChange={(e) => setJudgeTargetId(e.target.value)}
+              onChange={(e) => {
+                setJudgeTargetId(e.target.value);
+                props.onDefaultJudgeChange(e.target.value);
+              }}
             >
               <option value="">选择视觉评委模型（禁止同名自评）</option>
               {props.allTargets.map((t) => (
@@ -173,31 +186,53 @@ export function PelicanTab(props: PelicanTabProps) {
           </label>
 
           <span className={`badge ${props.chromeAvailable ? 'badge-ok' : ''}`}>
-            后台 CDP Chrome: {props.chromeAvailable ? '已就绪' : '无（自动使用前端 SVG 抽帧）'}
+            抽帧模式: {props.chromeAvailable ? '优先无头 Chrome CDP（全动画支持）' : '前端 SVG SMIL+CSS 步进'}
           </span>
         </div>
       </div>
 
-      {props.runs.length === 0 ? (
+      {modalExport && (
+        <div className="card stack" style={{ borderColor: 'var(--accent)' }}>
+          <div className="space-between">
+            <strong>沙箱内动图导出预览：{modalExport.filename}（右键图片「另存为」即可保存）</strong>
+            <button className="btn btn-sm" onClick={() => setModalExport(null)}>
+              关闭
+            </button>
+          </div>
+          <img
+            src={modalExport.dataUrl}
+            alt={modalExport.filename}
+            style={{ maxWidth: 480, borderRadius: 8, border: '1px solid var(--border)' }}
+          />
+        </div>
+      )}
+
+      {visibleRuns.length === 0 ? (
         <div className="card muted">尚无鹈鹕评测记录。选择左侧模型并点击「开始鹈鹕评测」。</div>
       ) : (
-        props.runs.slice(0, 6).map((run) => {
-          const hasFailed = run.items.some((i) => i.status === 'error');
+        visibleRuns.map((run) => {
+          const isRunning = props.activeRunIds.includes(run.id);
+          const hasFailed = run.items.some((i) => i.status === 'error' || i.status === 'aborted');
           return (
             <div key={run.id} className="card stack">
               <div className="space-between">
                 <div className="row">
                   <strong>{run.sceneTitle}</strong>
                   <span className="badge">校验码: {run.challengeCode}</span>
+                  {isRunning && <span className="badge badge-warn">运行中…</span>}
                   <span className="muted">{new Date(run.createdAt).toLocaleString()}</span>
                 </div>
                 <div className="row">
-                  {hasFailed && (
+                  {isRunning && (
                     <button
-                      className="btn btn-sm"
-                      disabled={props.busy}
-                      onClick={() => handleRetryFailed(run)}
+                      className="btn btn-sm btn-danger"
+                      onClick={() => void props.api.cancelRun(run.id)}
                     >
+                      取消任务
+                    </button>
+                  )}
+                  {!isRunning && hasFailed && (
+                    <button className="btn btn-sm" onClick={() => handleRetryFailed(run)}>
                       仅重试失败项（保留成功作品）
                     </button>
                   )}
@@ -212,7 +247,7 @@ export function PelicanTab(props: PelicanTabProps) {
                   </button>
                   <button
                     className="btn btn-sm btn-danger"
-                    disabled={Boolean(run.protected)}
+                    disabled={Boolean(run.protected) || isRunning}
                     onClick={async () => {
                       await props.api.deleteRun(run.id);
                       await props.onReload();
@@ -257,8 +292,10 @@ export function PelicanTab(props: PelicanTabProps) {
                           title={`${item.target.model}-${run.challengeCode}`}
                           src={buildSandboxedPreviewDataUrl(preview.kind, preview.code)}
                         />
-                      ) : item.status === 'running' ? (
-                        <div className="alert">模型生成中…</div>
+                      ) : item.status === 'running' || item.status === 'pending' ? (
+                        <div className="alert">{item.status === 'running' ? '模型生成中…' : '排队等待中…'}</div>
+                      ) : item.previewId ? (
+                        <div className="alert">正在加载作品预览…</div>
                       ) : (
                         <div className="alert alert-danger">{item.error || '暂无预览'}</div>
                       )}
@@ -312,7 +349,7 @@ export function PelicanTab(props: PelicanTabProps) {
                           <>
                             <button
                               className="btn btn-sm btn-primary"
-                              disabled={props.busy || judgingKey === item.id}
+                              disabled={judgingKey === item.id}
                               onClick={() => handleVisualJudge(run, item)}
                             >
                               {judgingKey === item.id ? '抽帧评判中…' : '6 帧视觉自动打分'}
@@ -333,10 +370,9 @@ export function PelicanTab(props: PelicanTabProps) {
                             </button>
                           </>
                         )}
-                        {item.status === 'error' && (
+                        {(item.status === 'error' || item.status === 'aborted') && !isRunning && (
                           <button
                             className="btn btn-sm"
-                            disabled={props.busy}
                             onClick={() => handleRetryFailed(run, [item.id])}
                           >
                             单模型重试

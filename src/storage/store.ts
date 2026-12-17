@@ -57,7 +57,20 @@ async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void
   } finally {
     await fh.close();
   }
-  await rename(staging, filePath);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      await rename(staging, filePath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 3) {
+        await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+        continue;
+      }
+      await rm(staging, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
 }
 
 export class LabStore {
@@ -344,7 +357,24 @@ export class LabStore {
   }
 
   async updateSettings(patch: Partial<PersistedState['settings']>): Promise<PersistedState['settings']> {
-    this.state.settings = { ...this.state.settings, ...patch };
+    const next = { ...this.state.settings };
+    if (patch.retentionMaxRuns !== undefined) {
+      const n = Number(patch.retentionMaxRuns);
+      if (Number.isFinite(n)) {
+        next.retentionMaxRuns = Math.max(10, Math.min(2000, Math.floor(n)));
+      }
+    }
+    if (patch.maskAccountsByDefault !== undefined) {
+      next.maskAccountsByDefault = Boolean(patch.maskAccountsByDefault);
+    }
+    if (patch.defaultJudgeTargetId !== undefined) {
+      next.defaultJudgeTargetId =
+        typeof patch.defaultJudgeTargetId === 'string' && patch.defaultJudgeTargetId.trim()
+          ? patch.defaultJudgeTargetId.trim()
+          : undefined;
+    }
+    this.state.settings = next;
+    this.applyRetention();
     await this.flush();
     return this.getSettings();
   }

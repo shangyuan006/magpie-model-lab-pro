@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import http from 'node:http';
 import type { Socket } from 'node:net';
@@ -12,15 +12,16 @@ import { LabStore } from '../storage/store.ts';
 import { EventStreamHub } from './event-stream.ts';
 import {
   makeControlToken,
+  probeExistingServiceHealth,
   removeOwnerRecordIfMatch,
   requestPortHandover,
   safeTokenEquals,
   writeOwnerRecordAtomic,
 } from './lifecycle.ts';
 import { FingerprintBankManager } from '../engines/fingerprint-bank.ts';
-import { executePelicanRun, PELICAN_SCENES } from '../engines/pelican.ts';
-import { executeReasoningRun, REASONING_SUITES } from '../engines/reasoning.ts';
-import { executeFingerprintRun } from '../engines/fingerprint-runner.ts';
+import { createPendingPelicanRun, executePelicanRun, PELICAN_SCENES } from '../engines/pelican.ts';
+import { createPendingReasoningRun, executeReasoningRun, REASONING_SUITES } from '../engines/reasoning.ts';
+import { createPendingFingerprintRun, executeFingerprintRun } from '../engines/fingerprint-runner.ts';
 import {
   captureFramesHeadlessCdp,
   detectHeadlessChromeBinary,
@@ -42,14 +43,14 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024; // Allow up to 6 browser-captured PNG frames
+const MAX_JSON_BODY_BYTES = 16 * 1024 * 1024;
 
 function resolveUiDir(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    join(process.cwd(), 'dist', 'ui'),
     resolve(here, '..', '..', 'dist', 'ui'),
     resolve(here, 'ui'),
+    join(process.cwd(), 'dist', 'ui'),
   ];
   for (const dir of candidates) {
     if (existsSync(join(dir, 'index.html'))) return dir;
@@ -75,7 +76,12 @@ function validateUiOrigin(raw?: string | null): string | null {
  * IMPORTANT: Never emits `frame-ancestors` on the root service document!
  */
 export function buildServiceCsp(port: number, uiOrigin: string | null): string {
-  const sources = [`'self'`, `http://127.0.0.1:${port}`, `http://localhost:${port}`];
+  const sources = [
+    `'self'`,
+    `http://127.0.0.1:${port}`,
+    `http://localhost:${port}`,
+    `http://[::1]:${port}`,
+  ];
   if (uiOrigin && !sources.includes(uiOrigin)) {
     sources.push(uiOrigin);
   }
@@ -161,13 +167,28 @@ async function readJsonBody<T = Record<string, unknown>>(req: http.IncomingMessa
   return JSON.parse(raw) as T;
 }
 
+function parseFiniteInt(val: unknown, fallback: number, min: number, max: number): number {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
 export interface RunningLabServer {
   port: number;
   url: string;
   sessionToken: string;
   controlToken: string;
+  sharedExisting?: boolean;
   store: LabStore;
   close(): Promise<void>;
+}
+
+let lastGeneration = 0;
+function nextGeneration(): number {
+  const now = Date.now();
+  lastGeneration = now > lastGeneration ? now : lastGeneration + 1;
+  return lastGeneration;
 }
 
 export async function startLabServer(config: ResolvedConfig): Promise<RunningLabServer> {
@@ -186,9 +207,10 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
   const sessionToken = randomBytes(32).toString('hex');
   const controlToken = makeControlToken();
   const ownerNonce = randomBytes(12).toString('hex');
-  const generation = Date.now();
+  const generation = nextGeneration();
   const knownUiOrigins = new Set<string>();
   const sockets = new Set<Socket>();
+  const activeJobs = new Map<string, { controller: AbortController; promise: Promise<unknown> }>();
   const uiDir = resolveUiDir();
   const salt = await readOrCreateSalt(config.dataDir);
   const configDigest = createHmac('sha256', salt)
@@ -203,53 +225,55 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
     status: number,
     payload: unknown,
     corsOrigin: string | null,
+    headOnly = false,
   ) => {
     const body = JSON.stringify(payload);
     const headers: Record<string, string> = {
       'content-type': 'application/json; charset=utf-8',
+      'content-length': String(Buffer.byteLength(body, 'utf8')),
       'cache-control': 'no-store',
       'x-content-type-options': 'nosniff',
       vary: 'Origin',
     };
     if (corsOrigin) headers['access-control-allow-origin'] = corsOrigin;
     res.writeHead(status, headers);
-    res.end(body);
+    res.end(headOnly ? undefined : body);
   };
 
   const server = http.createServer(async (req, res) => {
     try {
       const method = (req.method || 'GET').toUpperCase();
+      const isHead = method === 'HEAD';
       const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
 
-      // Reject non-loopback Host headers (DNS-rebinding defense)
       if (!isAllowedHost(req.headers.host, boundPort)) {
         res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('Forbidden host');
+        res.end(isHead ? undefined : 'Forbidden host');
         return;
       }
 
       const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${boundPort}`);
       const pathname = parsedUrl.pathname;
 
-      // Public non-sensitive health probe
-      if (method === 'GET' && pathname === '/_lab/health') {
+      if ((method === 'GET' || isHead) && pathname === '/_lab/health') {
         sendJson(
           res,
           200,
           {
             ok: true,
             service: 'magpie-model-lab-pro',
-            version: '0.1.0',
+            version: '0.2.0',
             port: boundPort,
             configDigest,
             demo: config.demo,
           },
           null,
+          isHead,
         );
         return;
       }
 
-      // Collaborative port handover endpoint: strictly rejects browser requests with Origin
+      // Collaborative port handover: strictly rejects browser Origin AND verifies newerThan generation
       if (method === 'POST' && pathname === '/internal/handover') {
         if (originHeader) {
           res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
@@ -262,6 +286,11 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
           res.end('Invalid control token');
           return;
         }
+        const body = await readJsonBody<{ newerThan?: number }>(req);
+        if (typeof body.newerThan === 'number' && body.newerThan < generation) {
+          sendJson(res, 409, { ok: false, reason: 'stale_generation' }, null);
+          return;
+        }
         sendJson(res, 200, { ok: true, handingOver: true }, null);
         setTimeout(() => {
           void closeAll();
@@ -272,14 +301,13 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
       const corsOrigin = resolveAllowedCorsOrigin(originHeader, boundPort, knownUiOrigins);
       if (originHeader && !corsOrigin) {
         res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('Forbidden origin');
+        res.end(isHead ? undefined : 'Forbidden origin');
         return;
       }
 
-      // CORS preflight for authenticated sandbox requests
       if (method === 'OPTIONS') {
         const headers: Record<string, string> = {
-          'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+          'access-control-allow-methods': 'GET, HEAD, POST, DELETE, OPTIONS',
           'access-control-allow-headers': 'content-type, authorization, x-lab-token',
           'access-control-max-age': '600',
           vary: 'Origin',
@@ -290,8 +318,8 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
         return;
       }
 
-      // Root HTML entry: inject memory session token + boot context + HTTP-header CSP (no frame-ancestors!)
-      if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+      // Root HTML entry (GET or HEAD)
+      if ((method === 'GET' || isHead) && (pathname === '/' || pathname === '/index.html')) {
         const uiOrigin = validateUiOrigin(parsedUrl.searchParams.get('uiOrigin'));
         if (uiOrigin) knownUiOrigins.add(uiOrigin);
 
@@ -320,6 +348,7 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
 
         const headers: Record<string, string> = {
           'content-type': 'text/html; charset=utf-8',
+          'content-length': String(Buffer.byteLength(injected, 'utf8')),
           'cache-control': 'no-store',
           'content-security-policy': buildServiceCsp(boundPort, uiOrigin),
           'x-content-type-options': 'nosniff',
@@ -327,7 +356,7 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
         };
         if (corsOrigin) headers['access-control-allow-origin'] = corsOrigin;
         res.writeHead(200, headers);
-        res.end(injected);
+        res.end(isHead ? undefined : injected);
         return;
       }
 
@@ -339,7 +368,13 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
         const provided = headerToken || bearerToken;
 
         if (!safeTokenEquals(provided, sessionToken)) {
-          sendJson(res, 401, { error: 'Missing or invalid session token.' }, corsOrigin);
+          sendJson(
+            res,
+            401,
+            { error: '会话令牌已失效，请刷新页面重新握手。', code: 'SESSION_EXPIRED' },
+            corsOrigin,
+            isHead,
+          );
           return;
         }
 
@@ -355,32 +390,47 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
           events,
           bankManager,
           scheduler,
+          activeJobs,
           sendJson,
         });
         return;
       }
 
-      // Static assets strictly confined inside dist/ui (with CORS header for ES Modules in opaque sandbox)
-      if (method === 'GET') {
+      // Static assets strictly confined inside dist/ui AND must be regular files (no EISDIR 500 leak!)
+      if (method === 'GET' || isHead) {
         const cleanRel = pathname.replace(/^\/+/, '');
         const resolvedPath = resolve(uiDir, cleanRel);
         const rel = relative(uiDir, resolvedPath);
         if (!rel || rel.startsWith('..') || rel.includes('..') || !existsSync(resolvedPath)) {
           res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
-          res.end('Not Found');
+          res.end(isHead ? undefined : 'Not Found');
           return;
         }
-        const content = await readFile(resolvedPath);
+        let st;
+        try {
+          st = statSync(resolvedPath);
+        } catch {
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end(isHead ? undefined : 'Not Found');
+          return;
+        }
+        if (!st.isFile()) {
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end(isHead ? undefined : 'Not Found');
+          return;
+        }
+        const content = isHead ? null : await readFile(resolvedPath);
         const ext = extname(resolvedPath).toLowerCase();
         const headers: Record<string, string> = {
           'content-type': MIME_TYPES[ext] || 'application/octet-stream',
+          'content-length': String(st.size),
           'cache-control': cleanRel.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
           'x-content-type-options': 'nosniff',
           vary: 'Origin',
         };
         if (corsOrigin) headers['access-control-allow-origin'] = corsOrigin;
         res.writeHead(200, headers);
-        res.end(content);
+        res.end(isHead ? undefined : content);
         return;
       }
 
@@ -422,19 +472,48 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
     boundPort = await listenOnce();
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'EADDRINUSE' && config.port > 0) {
-      const handedOver = await requestPortHandover(config.dataDir, config.port, generation);
-      if (handedOver) {
-        await new Promise((r) => setTimeout(r, 200));
-        boundPort = await listenOnce();
+      // Check if an identical healthy instance is already serving (e.g. Desktop + magpie web sharing)
+      const existingHealth = await probeExistingServiceHealth(config.port);
+      if (existingHealth && existingHealth.configDigest === configDigest) {
+        // Attempt polite handover if same host restarted; if caller explicitly wants handover, proceed
+        const handedOver = await requestPortHandover(config.dataDir, config.port, generation);
+        if (!handedOver) {
+          // Reuse existing compatible service instance safely without crashing
+          events.closeAll();
+          return {
+            port: config.port,
+            url: `http://127.0.0.1:${config.port}/`,
+            sessionToken,
+            controlToken,
+            sharedExisting: true,
+            store,
+            close: async () => {},
+          };
+        }
       } else {
-        throw err;
+        const handedOver = await requestPortHandover(config.dataDir, config.port, generation);
+        if (!handedOver) throw err;
       }
+
+      // Retry binding with backoff (Windows fsync + socket drain can take >200ms)
+      let bound = false;
+      let lastErr: unknown = err;
+      for (const delay of [120, 200, 350, 500, 650]) {
+        await new Promise((r) => setTimeout(r, delay));
+        try {
+          boundPort = await listenOnce();
+          bound = true;
+          break;
+        } catch (retryErr) {
+          lastErr = retryErr;
+        }
+      }
+      if (!bound) throw lastErr;
     } else {
       throw err;
     }
   }
 
-  // Load persisted state ONLY AFTER port binding succeeds (avoid competing writers)
   await store.load();
   if (config.demo) {
     await seedDemoStoreIfEmpty(store);
@@ -453,6 +532,14 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
   const closeAll = async () => {
     if (closed) return;
     closed = true;
+    const jobs = Array.from(activeJobs.values());
+    for (const job of jobs) {
+      job.controller.abort();
+    }
+    if (jobs.length > 0) {
+      await Promise.allSettled(jobs.map((j) => j.promise));
+    }
+    activeJobs.clear();
     await scheduler.close();
     events.closeAll();
     await store.flush();
@@ -498,9 +585,44 @@ async function handleApiRequest(ctx: {
   events: EventStreamHub;
   bankManager: FingerprintBankManager;
   scheduler: MonitorScheduler;
-  sendJson: (res: http.ServerResponse, status: number, payload: unknown, corsOrigin: string | null) => void;
+  activeJobs: Map<string, { controller: AbortController; promise: Promise<unknown> }>;
+  sendJson: (
+    res: http.ServerResponse,
+    status: number,
+    payload: unknown,
+    corsOrigin: string | null,
+    headOnly?: boolean,
+  ) => void;
 }): Promise<void> {
-  const { req, res, method, pathname, corsOrigin, config, store, events, bankManager, scheduler, sendJson } = ctx;
+  const {
+    req,
+    res,
+    method,
+    pathname,
+    corsOrigin,
+    config,
+    store,
+    events,
+    bankManager,
+    scheduler,
+    activeJobs,
+    sendJson,
+  } = ctx;
+
+  const emitSummaryRefresh = () => {
+    const runs = store.getRuns();
+    events.emit(
+      'summary:update',
+      {
+        plans: store.getPlans(),
+        usageLedger: store.getUsageLedger(),
+        fingerprintCalendar: store.getFingerprintCalendar(30),
+        degradationVerdicts: evaluateDegradationVerdicts(runs),
+        activeRunIds: Array.from(activeJobs.keys()),
+      },
+      'summary',
+    );
+  };
 
   if (method === 'GET' && pathname === '/api/events') {
     events.addClient(res, corsOrigin || undefined);
@@ -535,6 +657,7 @@ async function handleApiRequest(ctx: {
       {
         demo: config.demo,
         chromeAvailable: Boolean(detectHeadlessChromeBinary()),
+        activeRunIds: Array.from(activeJobs.keys()),
         targets: discovered.targets,
         warnings: discovered.warnings,
         runs,
@@ -553,7 +676,6 @@ async function handleApiRequest(ctx: {
     return;
   }
 
-  // Read-only 48-hex capability preview payload for data:text/html double-sandbox iframe
   const previewMatch = pathname.match(/^\/api\/preview\/([a-f0-9]{16,64})\/payload$/i);
   if (method === 'GET' && previewMatch) {
     const art = store.getPreview(previewMatch[1]);
@@ -570,6 +692,22 @@ async function handleApiRequest(ctx: {
     return;
   }
 
+  // Cancel any in-flight async run immediately
+  const cancelMatch = pathname.match(/^\/api\/runs\/([^/]+)\/cancel$/);
+  if (method === 'POST' && cancelMatch) {
+    const runId = cancelMatch[1];
+    const job = activeJobs.get(runId);
+    if (!job) {
+      sendJson(res, 200, { ok: false, message: '该任务未在运行中。' }, corsOrigin);
+      return;
+    }
+    job.controller.abort();
+    emitSummaryRefresh();
+    sendJson(res, 200, { ok: true, runId }, corsOrigin);
+    return;
+  }
+
+  // Async 202 Pelican Run (prevents 504 timeouts behind Nginx / Cloudflare / Docker proxies)
   if (method === 'POST' && pathname === '/api/runs/pelican') {
     const body = await readJsonBody<{ targets?: AccountTarget[]; sceneId?: string }>(req);
     const targets = Array.isArray(body.targets) ? body.targets : [];
@@ -577,15 +715,28 @@ async function handleApiRequest(ctx: {
       sendJson(res, 400, { error: '请至少选择一个测试目标模型。' }, corsOrigin);
       return;
     }
-    const run = await executePelicanRun({
+    const pendingRun = createPendingPelicanRun({ targets, sceneId: body.sceneId });
+    await store.upsertRun(pendingRun);
+    const ctrl = new AbortController();
+    const jobPromise = executePelicanRun({
       gatewayUrl: config.gatewayUrl,
       apiKey: config.apiKey,
       store,
       events,
       targets,
-      sceneId: body.sceneId,
-    });
-    sendJson(res, 200, { run }, corsOrigin);
+      existingRun: pendingRun,
+      signal: ctrl.signal,
+    })
+      .catch(() => {})
+      .finally(() => {
+        activeJobs.delete(pendingRun.id);
+        emitSummaryRefresh();
+      });
+    activeJobs.set(pendingRun.id, { controller: ctrl, promise: jobPromise });
+    events.emit('run:update', { runId: pendingRun.id, module: 'pelican', run: pendingRun }, `run:${pendingRun.id}`);
+    emitSummaryRefresh();
+
+    sendJson(res, 202, { run: pendingRun, accepted: true }, corsOrigin);
     return;
   }
 
@@ -596,17 +747,31 @@ async function handleApiRequest(ctx: {
       sendJson(res, 404, { error: '未找到对应的鹈鹕测试记录。' }, corsOrigin);
       return;
     }
+    if (activeJobs.has(existing.id)) {
+      sendJson(res, 409, { error: '该批次正在运行中，请先等待完成或取消。' }, corsOrigin);
+      return;
+    }
     const body = await readJsonBody<{ itemIds?: string[] }>(req);
-    const run = await executePelicanRun({
+    const ctrl = new AbortController();
+    const jobPromise = executePelicanRun({
       gatewayUrl: config.gatewayUrl,
       apiKey: config.apiKey,
       store,
       events,
       targets: existing.items.map((i) => i.target),
       existingRun: existing,
-      retryItemIds: body.itemIds,
-    });
-    sendJson(res, 200, { run }, corsOrigin);
+      retryItemIds: body.itemIds ?? [],
+      signal: ctrl.signal,
+    })
+      .catch(() => {})
+      .finally(() => {
+        activeJobs.delete(existing.id);
+        emitSummaryRefresh();
+      });
+    activeJobs.set(existing.id, { controller: ctrl, promise: jobPromise });
+    emitSummaryRefresh();
+
+    sendJson(res, 202, { run: existing, accepted: true }, corsOrigin);
     return;
   }
 
@@ -666,15 +831,18 @@ async function handleApiRequest(ctx: {
       frames,
       captureMode,
       audit: item.audit,
+      store,
     });
 
     item.visualJudge = result;
     await store.upsertRun(pelRun);
     events.emit('run:update', { runId: pelRun.id, module: 'pelican', run: pelRun }, `run:${pelRun.id}`);
+    emitSummaryRefresh();
     sendJson(res, 200, { visualJudge: result, run: pelRun }, corsOrigin);
     return;
   }
 
+  // Async 202 Reasoning Run
   if (method === 'POST' && pathname === '/api/runs/reasoning') {
     const body = await readJsonBody<{ targets?: AccountTarget[]; suiteId?: string; seed?: number }>(req);
     const targets = Array.isArray(body.targets) ? body.targets : [];
@@ -682,19 +850,36 @@ async function handleApiRequest(ctx: {
       sendJson(res, 400, { error: '请至少选择一个测试目标模型。' }, corsOrigin);
       return;
     }
-    const run = await executeReasoningRun({
+    const { run: pendingRun } = createPendingReasoningRun({
+      targets,
+      suiteId: body.suiteId,
+      seed: body.seed,
+    });
+    await store.upsertRun(pendingRun);
+    const ctrl = new AbortController();
+    const jobPromise = executeReasoningRun({
       gatewayUrl: config.gatewayUrl,
       apiKey: config.apiKey,
       store,
       events,
       targets,
-      suiteId: body.suiteId,
-      seed: body.seed,
-    });
-    sendJson(res, 200, { run }, corsOrigin);
+      existingRun: pendingRun,
+      signal: ctrl.signal,
+    })
+      .catch(() => {})
+      .finally(() => {
+        activeJobs.delete(pendingRun.id);
+        emitSummaryRefresh();
+      });
+    activeJobs.set(pendingRun.id, { controller: ctrl, promise: jobPromise });
+    events.emit('run:update', { runId: pendingRun.id, module: 'reasoning', run: pendingRun }, `run:${pendingRun.id}`);
+    emitSummaryRefresh();
+
+    sendJson(res, 202, { run: pendingRun, accepted: true }, corsOrigin);
     return;
   }
 
+  // Async 202 Fingerprint + Tokenizer Run
   if (method === 'POST' && pathname === '/api/runs/fingerprint') {
     const body = await readJsonBody<{
       targets?: AccountTarget[];
@@ -708,19 +893,43 @@ async function handleApiRequest(ctx: {
       sendJson(res, 400, { error: '请至少选择一个测试目标模型。' }, corsOrigin);
       return;
     }
-    const run = await executeFingerprintRun({
+    const snapshot = await bankManager.loadSnapshot(body.snapshotSha256);
+    const strictMode = Boolean(body.strictMode);
+    const earlyStop = strictMode ? false : body.earlyStop !== false;
+    const pendingRun = createPendingFingerprintRun({
+      targets,
+      snapshotSha256: snapshot.meta.sha256,
+      snapshotBuiltAt: snapshot.meta.builtAt,
+      strictMode,
+      earlyStop,
+      includeTokenizer: Boolean(body.includeTokenizer),
+    });
+    await store.upsertRun(pendingRun);
+    const ctrl = new AbortController();
+    const jobPromise = executeFingerprintRun({
       gatewayUrl: config.gatewayUrl,
       apiKey: config.apiKey,
       store,
       events,
       bankManager,
       targets,
-      snapshotSha256: body.snapshotSha256,
-      strictMode: body.strictMode,
-      earlyStop: body.earlyStop,
-      includeTokenizer: body.includeTokenizer,
-    });
-    sendJson(res, 200, { run }, corsOrigin);
+      snapshotSha256: snapshot.meta.sha256,
+      strictMode,
+      earlyStop,
+      includeTokenizer: Boolean(body.includeTokenizer),
+      existingRun: pendingRun,
+      signal: ctrl.signal,
+    })
+      .catch(() => {})
+      .finally(() => {
+        activeJobs.delete(pendingRun.id);
+        emitSummaryRefresh();
+      });
+    activeJobs.set(pendingRun.id, { controller: ctrl, promise: jobPromise });
+    events.emit('run:update', { runId: pendingRun.id, module: 'fingerprint', run: pendingRun }, `run:${pendingRun.id}`);
+    emitSummaryRefresh();
+
+    sendJson(res, 202, { run: pendingRun, accepted: true }, corsOrigin);
     return;
   }
 
@@ -759,6 +968,7 @@ async function handleApiRequest(ctx: {
       sendJson(res, 404, { error: '记录不存在。' }, corsOrigin);
       return;
     }
+    emitSummaryRefresh();
     sendJson(res, 200, { ok: true }, corsOrigin);
     return;
   }
@@ -771,8 +981,8 @@ async function handleApiRequest(ctx: {
       name: String(body.name || '定时巡检计划').trim(),
       module: body.module === 'reasoning' || body.module === 'fingerprint' ? body.module : 'pelican',
       enabled: Boolean(body.enabled),
-      intervalMinutes: Math.max(60, Math.floor(Number(body.intervalMinutes) || 120)),
-      jitterMinutes: Math.max(0, Math.min(15, Math.floor(Number(body.jitterMinutes) || 10))),
+      intervalMinutes: parseFiniteInt(body.intervalMinutes, 120, 60, 10080),
+      jitterMinutes: parseFiniteInt(body.jitterMinutes, 10, 0, 15),
       quietWindow: {
         enabled: Boolean(body.quietWindow?.enabled),
         start: String(body.quietWindow?.start || '23:30'),
@@ -782,13 +992,14 @@ async function handleApiRequest(ctx: {
         body.holidayRegion === 'US' || body.holidayRegion === 'WEEKEND_ONLY'
           ? body.holidayRegion
           : 'CN',
-      restDaySamples: Math.max(0, Math.min(8, Math.floor(Number(body.restDaySamples) || 3))),
+      restDaySamples: parseFiniteInt(body.restDaySamples, 3, 0, 8),
       targets: Array.isArray(body.targets) ? body.targets : [],
       options: body.options || {},
       lastRunAt: body.lastRunAt,
     };
     plan.nextRunAt = plan.enabled ? computeNextScheduledTime(plan).toISOString() : undefined;
     await store.upsertPlan(plan);
+    emitSummaryRefresh();
     sendJson(res, 200, { plan }, corsOrigin);
     return;
   }
@@ -800,14 +1011,24 @@ async function handleApiRequest(ctx: {
       sendJson(res, 404, { error: '计划不存在。' }, corsOrigin);
       return;
     }
+    emitSummaryRefresh();
     sendJson(res, 200, { ok: true }, corsOrigin);
     return;
   }
 
   const runNowPlanMatch = pathname.match(/^\/api\/plans\/([^/]+)\/run-now$/);
   if (method === 'POST' && runNowPlanMatch) {
-    const result = await scheduler.triggerNow(runNowPlanMatch[1]);
-    sendJson(res, 200, result, corsOrigin);
+    const planId = runNowPlanMatch[1];
+    const plan = store.getPlans().find((p) => p.id === planId);
+    if (!plan) {
+      sendJson(res, 404, { error: `未找到巡检计划 ${planId}` }, corsOrigin);
+      return;
+    }
+    void scheduler
+      .triggerNow(planId)
+      .catch(() => {})
+      .finally(() => emitSummaryRefresh());
+    sendJson(res, 202, { accepted: true, planId }, corsOrigin);
     return;
   }
 

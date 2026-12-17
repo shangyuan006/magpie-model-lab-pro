@@ -2,7 +2,7 @@ import { applyPalette, GIFEncoder, quantize } from 'gifenc';
 
 /**
  * Builds a strict double-sandboxed data:text/html URL for untrusted model SVG/HTML artwork.
- * Prevents scripts inside model output from reading Magpie plugin token URLs or making network calls.
+ * Strips HTML comments before locating `<head>` so `<!-- <head> -->` cannot bypass CSP placement.
  */
 export function buildSandboxedPreviewDataUrl(kind: 'svg' | 'html', code: string): string {
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:;" />`;
@@ -10,24 +10,53 @@ export function buildSandboxedPreviewDataUrl(kind: 'svg' | 'html', code: string)
   if (kind === 'svg') {
     doc = `<!doctype html><html><head><meta charset="utf-8"/>${cspMeta}<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#0f172a;display:grid;place-items:center;}svg{max-width:100%;max-height:100%;width:100%;height:100%;display:block;}</style></head><body>${code}</body></html>`;
   } else {
-    doc = /<head[^>]*>/i.test(code)
-      ? code.replace(/<head([^>]*)>/i, `<head$1>${cspMeta}`)
-      : `<!doctype html><html><head><meta charset="utf-8"/>${cspMeta}</head><body>${code}</body></html>`;
+    // Strip leading HTML comments before finding real <head> tag, or wrap cleanly at top
+    const cleaned = code.replace(/<!--[\s\S]*?-->/g, '');
+    if (/<head(?:\s[^>]*)?>/i.test(cleaned)) {
+      doc = cleaned.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}${cspMeta}`);
+    } else if (/<html(?:\s[^>]*)?>/i.test(cleaned)) {
+      doc = cleaned.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}<head><meta charset="utf-8"/>${cspMeta}</head>`);
+    } else {
+      doc = `<!doctype html><html><head><meta charset="utf-8"/>${cspMeta}</head><body>${cleaned}</body></html>`;
+    }
   }
   return `data:text/html;charset=utf-8,${encodeURIComponent(doc)}`;
 }
 
-function extractMainSvg(code: string): string | null {
+/**
+ * Extracts main <svg> while preserving any parent HTML `<style>` blocks (so CSS `@keyframes`
+ * defined in `<head><style>` remain active during browser-side frame stepping!).
+ */
+function extractMainSvgWithStyles(code: string): string | null {
   const matches = Array.from(code.matchAll(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi)).map((m) => m[0]);
   if (!matches.length) return null;
   matches.sort((a, b) => b.length - a.length);
-  return matches[0];
+  let mainSvg = matches[0];
+
+  const externalStyles = Array.from(code.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi))
+    .map((m) => m[1])
+    .filter((css) => !mainSvg.includes(css));
+
+  if (externalStyles.length > 0) {
+    const styleBlock = `<style>${externalStyles.join('\n')}</style>`;
+    mainSvg = mainSvg.replace(/<svg\b[^>]*>/i, (openTag) => `${openTag}${styleBlock}`);
+  }
+  return mainSvg;
 }
 
+const BAKED_CSS_PROPS = [
+  'transform',
+  'transform-origin',
+  'opacity',
+  'stroke-dashoffset',
+  'fill',
+  'stroke',
+] as const;
+
 /**
- * Pure-browser stepped SVG renderer: mounts a cloned SVG in a hidden container,
- * steps SMIL/CSS animations to `tSec`, serializes the evaluated state, and rasterizes onto Canvas.
- * Works identically in Magpie Desktop AND headless Magpie Docker with zero Chromium/Edge backend dependency!
+ * Pure-browser stepped SVG renderer supporting BOTH:
+ * 1) CSS `@keyframes` / Web Animations API (stepped via `getAnimations({ subtree: true })` + computed style baking)
+ * 2) SVG SMIL `<animateTransform>` (respecting `additive="replace"` vs `"sum"`) and `<animate>` attributes!
  */
 async function renderSvgAtTimeToCanvas(
   svgMarkup: string,
@@ -36,7 +65,9 @@ async function renderSvgAtTimeToCanvas(
   height: number,
 ): Promise<HTMLCanvasElement> {
   const host = document.createElement('div');
-  host.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:800px;height:500px;visibility:hidden;pointer-events:none;';
+  // Keep opacity: 0.01 (not visibility: hidden / display: none) so browser runs CSS animations!
+  host.style.cssText =
+    `position:fixed;left:-10000px;top:0;width:${width}px;height:${height}px;opacity:0.01;pointer-events:none;overflow:hidden;`;
   host.innerHTML = svgMarkup;
   document.body.appendChild(host);
 
@@ -50,23 +81,66 @@ async function renderSvgAtTimeToCanvas(
     svgEl.setAttribute('width', String(width));
     svgEl.setAttribute('height', String(height));
 
-    // Step SMIL animations and bake current animated transforms/attributes into static snapshot
-    try {
-      svgEl.pauseAnimations?.();
-      svgEl.setCurrentTime?.(tSec);
-    } catch {
-      // Some browsers don't support setCurrentTime on detached/hidden SVGs
+    // Force layout so CSS @keyframes animations instantiate
+    void svgEl.getBoundingClientRect();
+
+    // 1. Step CSS / Web Animations to exact tSec and bake their computed styles onto targets
+    const cssAnims = typeof svgEl.getAnimations === 'function' ? svgEl.getAnimations({ subtree: true }) : [];
+    const animatedTargets = new Set<Element>();
+    for (const anim of cssAnims) {
+      try {
+        anim.pause();
+        anim.currentTime = tSec * 1000;
+        const target = (anim.effect as KeyframeEffect | null)?.target;
+        if (target instanceof Element) animatedTargets.add(target);
+      } catch {
+        // Ignore unsupported animations
+      }
     }
 
-    // Bake SMIL <animateTransform> at tSec into concrete transform attribute for canvas rasterization
+    for (const el of animatedTargets) {
+      const cs = window.getComputedStyle(el);
+      const inlineParts: string[] = [];
+      for (const prop of BAKED_CSS_PROPS) {
+        const val = cs.getPropertyValue(prop);
+        if (val && val !== 'none') {
+          inlineParts.push(`${prop}:${val}`);
+        }
+      }
+      if (inlineParts.length > 0) {
+        const prevStyle = el.getAttribute('style') || '';
+        el.setAttribute('style', `${prevStyle};${inlineParts.join(';')};animation:none !important;`);
+      }
+    }
+
+    // 2. Step & bake SMIL <animateTransform> (respecting additive="replace" vs "sum")
     const animatedTransforms = Array.from(svgEl.querySelectorAll('animateTransform'));
     for (const anim of animatedTransforms) {
       const parent = anim.parentElement;
       if (!parent) continue;
       const baked = evaluateAnimateTransformAt(anim, tSec);
       if (baked) {
+        const additive = (anim.getAttribute('additive') || 'replace').toLowerCase();
         const existing = parent.getAttribute('transform') || '';
-        parent.setAttribute('transform', existing ? `${existing} ${baked}` : baked);
+        if (additive === 'sum' && existing) {
+          parent.setAttribute('transform', `${existing} ${baked}`);
+        } else {
+          parent.setAttribute('transform', baked);
+        }
+      }
+      anim.remove();
+    }
+
+    // 3. Step & bake SMIL <animate> numeric/color attributes
+    const smilAnims = Array.from(svgEl.querySelectorAll('animate'));
+    for (const anim of smilAnims) {
+      const parent = anim.parentElement;
+      const attr = anim.getAttribute('attributeName');
+      if (parent && attr) {
+        const bakedVal = evaluateAnimateAttrAt(anim, tSec);
+        if (bakedVal !== null) {
+          parent.setAttribute(attr, bakedVal);
+        }
       }
       anim.remove();
     }
@@ -152,14 +226,40 @@ function evaluateAnimateTransformAt(anim: Element, tSec: number): string | null 
   return `${type}(${interp.join(' ')})`;
 }
 
-/**
- * Captures 6 stepped PNG frames from an SVG/HTML artwork in the browser for Vision LLM judging.
- */
+function evaluateAnimateAttrAt(anim: Element, tSec: number): string | null {
+  const dur = parseDurSec(anim.getAttribute('dur'));
+  const phase = (tSec % dur) / dur;
+  const valuesAttr = anim.getAttribute('values');
+  let rawFrames: string[] = [];
+  if (valuesAttr) {
+    rawFrames = valuesAttr
+      .split(';')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  } else {
+    const f = anim.getAttribute('from')?.trim();
+    const t = anim.getAttribute('to')?.trim();
+    if (f && t) rawFrames = [f, t];
+  }
+  if (rawFrames.length < 2) return null;
+
+  const nums = rawFrames.map((s) => Number(s));
+  const segCount = rawFrames.length - 1;
+  const scaled = phase * segCount;
+  const segIdx = Math.min(segCount - 1, Math.floor(scaled));
+  const localT = scaled - segIdx;
+  if (nums.every((n) => Number.isFinite(n))) {
+    const val = nums[segIdx] + (nums[segIdx + 1] - nums[segIdx]) * localT;
+    return String(Math.round(val * 1000) / 1000);
+  }
+  return rawFrames[Math.round(scaled)] ?? rawFrames[0];
+}
+
 export async function captureSvgFramesInBrowser(
   code: string,
   frameCount = 6,
 ): Promise<string[]> {
-  const svg = extractMainSvg(code);
+  const svg = extractMainSvgWithStyles(code);
   if (!svg) {
     throw new Error('该作品不含可提取的主 <svg> 元素，纯浏览器端抽帧仅支持 SVG 动画；复杂 Canvas/HTML 需服务端 Chrome CDP。');
   }
@@ -171,11 +271,8 @@ export async function captureSvgFramesInBrowser(
   return frames;
 }
 
-/**
- * Exports a single high-resolution PNG Blob from an SVG artwork directly in browser.
- */
 export async function exportSvgAsPngBlob(code: string): Promise<Blob> {
-  const svg = extractMainSvg(code);
+  const svg = extractMainSvgWithStyles(code);
   if (!svg) throw new Error('未找到可导出的 <svg> 元素。');
   const canvas = await renderSvgAtTimeToCanvas(svg, 0.25, 800, 500);
   return new Promise<Blob>((resolveBlob, rejectBlob) => {
@@ -186,15 +283,12 @@ export async function exportSvgAsPngBlob(code: string): Promise<Blob> {
   });
 }
 
-/**
- * Pure-browser animated GIF encoder (gifenc) — works in Docker/Web without Chrome/Edge/FFmpeg!
- */
 export async function exportSvgAsGifBlob(
   code: string,
   frameCount = 16,
   fps = 10,
 ): Promise<Blob> {
-  const svg = extractMainSvg(code);
+  const svg = extractMainSvgWithStyles(code);
   if (!svg) throw new Error('未找到可导出动图的 <svg> 元素。');
 
   const width = 480;

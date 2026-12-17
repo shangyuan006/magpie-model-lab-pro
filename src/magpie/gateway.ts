@@ -4,7 +4,15 @@ import { decodeUtf8HeaderValue, encodeHeaderAccountPin, loopbackFetch } from './
 
 export const DEFAULT_SINGLE_MODEL_CHAR_BUDGET = 1_000_000;
 export const DEFAULT_ROUND_CHAR_BUDGET = 6_000_000;
-export const USER_AGENT = 'magpie-model-lab-pro/0.1.0';
+export const USER_AGENT = 'magpie-model-lab-pro/0.2.0';
+
+/**
+ * Models that reject or ignore explicit `temperature` parameters on OpenAI/Magpie endpoints.
+ */
+export function isRestrictedTemperatureModel(model: string): boolean {
+  const low = String(model || '').toLowerCase();
+  return /\bo[134](?:-|$)/.test(low) || /\bgpt-5\b|\bgpt-5[.-]/.test(low) || low.includes('codex');
+}
 
 export interface GatewayContentPart {
   type: 'text' | 'image_url';
@@ -66,6 +74,7 @@ export function classifyGatewayError(status: number, err?: unknown, secret?: str
 }
 
 function buildRequestBody(opts: GatewayCallOptions, protocol: ProtocolMode, stream: boolean): Record<string, unknown> {
+  const allowTemp = opts.temperature !== undefined && !isRestrictedTemperatureModel(opts.target.model);
   if (protocol === 'responses') {
     const input = opts.messages.map((m) => ({
       role: m.role,
@@ -85,7 +94,7 @@ function buildRequestBody(opts: GatewayCallOptions, protocol: ProtocolMode, stre
       store: false,
     };
     if (opts.maxTokens && opts.maxTokens > 0) body.max_output_tokens = opts.maxTokens;
-    if (opts.temperature !== undefined) body.temperature = opts.temperature;
+    if (allowTemp) body.temperature = opts.temperature;
     if (opts.target.reasoningEffort) body.reasoning = { effort: opts.target.reasoningEffort };
     return body;
   }
@@ -99,7 +108,7 @@ function buildRequestBody(opts: GatewayCallOptions, protocol: ProtocolMode, stre
     body.stream_options = { include_usage: true };
   }
   if (opts.maxTokens && opts.maxTokens > 0) body.max_tokens = opts.maxTokens;
-  if (opts.temperature !== undefined) body.temperature = opts.temperature;
+  if (allowTemp) body.temperature = opts.temperature;
   if (opts.target.reasoningEffort) body.reasoning_effort = opts.target.reasoningEffort;
   return body;
 }

@@ -55,6 +55,7 @@ test('Seeded reasoning suite is deterministic and grades FINAL_ANSWER / boxed fo
 
   assert.equal(gradeReasoningAnswer(`推演完成。\nFINAL_ANSWER: ${q1[0].expectedAnswer}`, q1[0]).correct, true);
   assert.equal(gradeReasoningAnswer(`因此答案为 \\boxed{${q1[0].expectedAnswer}}`, q1[0]).correct, true);
+  assert.equal(gradeReasoningAnswer(`嵌套花括号测试 \\boxed{\\text{答} ${q1[0].expectedAnswer}}`, q1[0]).correct, true);
   assert.equal(gradeReasoningAnswer('FINAL_ANSWER: 9999999', q1[0]).correct, false);
 });
 
@@ -87,6 +88,26 @@ test('Visual judge blocks same-model self-judging and applies critical-item caps
     motionDetected: true,
   });
   assert.equal(lowAnatomyCap.cappedTotal, 45);
+
+  // P1-5 regression: when rawTotal <= 55 and motionQuality is reduced to 4, cappedTotal must equal adjusted sum (43, NOT 54!)
+  const consistentSumCap = applyVisualJudgeRubric({
+    rawDimensions: {
+      pelicanAnatomy: 12,
+      bicycleMechanics: 12,
+      motionQuality: 15,
+      scenePromptAdherence: 8,
+      aestheticCraft: 7,
+    },
+    motionDetected: false,
+  });
+  const dimSum =
+    consistentSumCap.dimensions.pelicanAnatomy +
+    consistentSumCap.dimensions.bicycleMechanics +
+    consistentSumCap.dimensions.motionQuality +
+    consistentSumCap.dimensions.scenePromptAdherence +
+    consistentSumCap.dimensions.aestheticCraft;
+  assert.equal(consistentSumCap.cappedTotal, dimSum);
+  assert.equal(consistentSumCap.cappedTotal, 43);
 });
 
 test('Degradation verdict flags degraded only when mean drop >= 15 and >= 2/3 recent rounds dropped >= 15', () => {
@@ -119,7 +140,20 @@ test('Degradation verdict flags degraded only when mean drop >= 15 and >= 2/3 re
         latencyMs: 1000,
         usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2, estimatedCostUsd: null },
         routeVerification: { status: 'verified', requestedModel: 'm1' },
-        answers: [],
+        answers: [
+          {
+            questionId: 'q1',
+            title: 'q1',
+            category: 'c',
+            expectedAnswer: '1',
+            extractedAnswer: '1',
+            correct: true,
+            rawExcerpt: '',
+            latencyMs: 100,
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2, estimatedCostUsd: null },
+            routeVerification: { status: 'verified', requestedModel: 'm1' },
+          },
+        ],
       },
     ],
   });

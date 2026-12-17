@@ -20,6 +20,9 @@ const config = resolveConfig(parseArgs(process.argv.slice(2)));
 const running = await startLabServer(config);
 console.log(`[magpie-model-lab-pro] listening on ${running.url} (demo=${config.demo}, gateway=${config.gatewayUrl})`);
 
-attachHostLifecycleHooks(async () => {
-  await running.close();
-});
+attachHostLifecycleHooks(
+  async () => {
+    await running.close();
+  },
+  { handleSignals: true },
+);

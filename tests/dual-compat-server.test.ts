@@ -19,7 +19,7 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 
 test('Dual-compat HTTP server works both directly and behind simulated Magpie Docker /_magpie/service/ proxy', async () => {
   await withTempDir(async (dataDir) => {
-    const config = resolveConfig({ port: 0, dataDir, demo: true });
+    const config = resolveConfig({ port: 0, dataDir, demo: true, gatewayUrl: 'http://127.0.0.1:1' });
     const lab = await startLabServer(config);
 
     // Simulated Magpie Web / Docker reverse proxy mounted at /_magpie/plugin/tok123/_magpie/service/
@@ -132,6 +132,64 @@ test('Dual-compat HTTP server works both directly and behind simulated Magpie Do
         headers: { origin: 'null', 'x-lab-control': lab.controlToken },
       });
       assert.equal(badHandover.status, 403);
+
+      // 7. P1-9 regression: GET /assets directory returns 404 (NOT EISDIR 500), HEAD / and /_lab/health return 200
+      const dirReq = await loopbackFetch(`http://127.0.0.1:${lab.port}/assets`);
+      assert.equal(dirReq.status, 404);
+      const headRoot = await loopbackFetch(`http://127.0.0.1:${lab.port}/`, { method: 'HEAD' });
+      assert.equal(headRoot.status, 200);
+      assert.ok((headRoot.headers['content-security-policy'] || '').includes(`http://[::1]:${lab.port}`));
+      const headHealth = await loopbackFetch(`http://127.0.0.1:${lab.port}/_lab/health`, { method: 'HEAD' });
+      assert.equal(headHealth.status, 200);
+
+      // 8. P0-6 regression: POST /api/plans preserves explicit 0 for jitterMinutes and restDaySamples
+      const planRes = await loopbackFetch(`http://127.0.0.1:${lab.port}/api/plans`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-lab-token': bootJson.token },
+        body: JSON.stringify({
+          name: 'Zero Jitter & Rest Plan',
+          module: 'fingerprint',
+          enabled: false,
+          intervalMinutes: 60,
+          jitterMinutes: 0,
+          restDaySamples: 0,
+          targets: [],
+        }),
+      });
+      assert.equal(planRes.status, 200);
+      const savedPlan = (await planRes.json<{ plan: { jitterMinutes: number; restDaySamples: number } }>()).plan;
+      assert.equal(savedPlan.jitterMinutes, 0);
+      assert.equal(savedPlan.restDaySamples, 0);
+
+      // 9. P1-1 regression: POST /api/runs/reasoning returns 202 Accepted immediately + cancel works
+      const asyncRunRes = await loopbackFetch(`http://127.0.0.1:${lab.port}/api/runs/reasoning`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-lab-token': bootJson.token },
+        body: JSON.stringify({
+          targets: [
+            {
+              id: 't-async',
+              provider: 'openai',
+              providerLabel: 'OpenAI',
+              accountLabel: 'acc',
+              model: 'gpt-5.2',
+              displayModel: 'gpt-5.2',
+              protocol: 'chat',
+              pricing: null,
+              source: 'demo',
+            },
+          ],
+          suiteId: 'candy-classic-v1',
+          seed: 99999,
+        }),
+      });
+      assert.equal(asyncRunRes.status, 202);
+      const asyncRun = (await asyncRunRes.json<{ run: { id: string } }>()).run;
+      const cancelRes = await loopbackFetch(`http://127.0.0.1:${lab.port}/api/runs/${asyncRun.id}/cancel`, {
+        method: 'POST',
+        headers: { 'x-lab-token': bootJson.token },
+      });
+      assert.equal(cancelRes.status, 200);
     } finally {
       await new Promise<void>((r) => proxy.close(() => r()));
       await lab.close();
@@ -141,15 +199,16 @@ test('Dual-compat HTTP server works both directly and behind simulated Magpie Do
 
 test('Collaborative port handover gracefully transfers port ownership to newer instance', async () => {
   await withTempDir(async (dataDir) => {
-    const first = await startLabServer(resolveConfig({ port: 0, dataDir, demo: true }));
+    const first = await startLabServer(resolveConfig({ port: 0, dataDir, demo: true, gatewayUrl: 'http://127.0.0.1:1' }));
     const port = first.port;
-    const second = await startLabServer(resolveConfig({ port, dataDir, demo: true }));
+    let second: Awaited<ReturnType<typeof startLabServer>> | undefined;
     try {
+      second = await startLabServer(resolveConfig({ port, dataDir, demo: true, gatewayUrl: 'http://127.0.0.1:1' }));
       assert.equal(second.port, port);
       const health = await loopbackFetch(`http://127.0.0.1:${port}/_lab/health`);
       assert.equal(health.status, 200);
     } finally {
-      await second.close();
+      if (second) await second.close();
       await first.close();
     }
   });

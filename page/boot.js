@@ -76,6 +76,11 @@
   }
 
   return (async () => {
+    let pendingAction = null;
+    window.magpie?.onAction?.((action) => {
+      pendingAction = action;
+    });
+
     const theme = await window.magpie?.ready;
     followLanguage(theme);
     window.magpie?.onTheme?.(followLanguage);
@@ -113,12 +118,11 @@
       if (theme.lang) target.searchParams.set('lang', theme.lang);
     }
 
-    const providerCtx = window.magpie?.context?.provider;
+    const providerCtx = pendingAction?.provider || window.magpie?.context?.provider;
     if (providerCtx?.id) {
       target.searchParams.set('provider', providerCtx.id);
     }
-    const actionCtx = window.magpie?.context?.action;
-    if (actionCtx === 'model-lab-fingerprint') {
+    if (pendingAction?.id === 'model-lab-fingerprint') {
       target.searchParams.set('tab', 'fingerprint');
     }
 
@@ -133,16 +137,18 @@
     });
 
     if (localFallback) {
+      const field = document.getElementById('service-url');
+      const box = document.getElementById('fallback');
+      if (field) {
+        field.value = localFallback;
+        field.onclick = () => field.select();
+      }
       setTimeout(() => {
         if (statusEl) statusEl.textContent = text.fallback;
-        const field = document.getElementById('service-url');
-        const box = document.getElementById('fallback');
-        if (field) {
-          field.value = localFallback;
-          field.onclick = () => field.select();
-        }
         if (box) box.hidden = false;
-      }, 4000);
+      }, 2500);
+      // Small settle delay on desktop cold-start so shared Bun host finishes binding before navigation
+      await new Promise((r) => setTimeout(r, 150));
     }
 
     location.replace(target.href);

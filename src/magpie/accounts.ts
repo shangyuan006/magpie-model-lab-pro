@@ -71,7 +71,11 @@ function parsePricing(raw: RawModelEntry['pricing']): TargetPricing | null {
 
 function defaultProtocolForModel(provider: string, model: string): ProtocolMode {
   const combined = `${provider} ${model}`.toLowerCase();
-  if (combined.includes('codex') || /\bo[134]-/.test(combined)) {
+  if (
+    combined.includes('codex') ||
+    /\bo[134](?:-|$)/.test(combined) ||
+    /\bgpt-5(?:\.\d+)?-pro\b/.test(combined)
+  ) {
     return 'responses';
   }
   return 'chat';

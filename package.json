@@ -1,6 +1,6 @@
 {
   "name": "magpie-model-lab-pro",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Magpie Model Lab Pro: Pelican Animation, Anti-Memorization Candy & Seeded Reasoning, Dubias Fingerprint + Differential Tokenizer Probe, Visual Auto-Judging, and Scheduled Monitoring for Magpie Desktop & Docker/Web.",
   "type": "module",
   "license": "MIT",

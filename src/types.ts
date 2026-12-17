@@ -78,7 +78,7 @@ export interface VisualJudgeResult {
 export interface PelicanRunItem {
   id: string;
   target: AccountTarget;
-  status: 'pending' | 'running' | 'done' | 'error';
+  status: 'pending' | 'running' | 'done' | 'error' | 'aborted';
   latencyMs: number;
   usage: TokenUsage;
   routeVerification: RouteVerification;
@@ -129,7 +129,7 @@ export interface ReasoningAnswerResult {
 export interface ReasoningRunItem {
   id: string;
   target: AccountTarget;
-  status: 'pending' | 'running' | 'done' | 'error';
+  status: 'pending' | 'running' | 'done' | 'error' | 'aborted';
   correctCount: number;
   totalCount: number;
   accuracy: number;
@@ -160,8 +160,7 @@ export interface FingerprintCandidate {
   familyName: string;
   score: number;
   probability: number | null;
-  frequencyRank: number;
-  positionalRank: number;
+  rank: number;
 }
 
 export interface FingerprintSampleRecord {
@@ -189,9 +188,11 @@ export interface TokenizerProbeSummary {
   baselineDrift: boolean;
   verdict: {
     status: 'match' | 'mismatch' | 'unmapped' | 'inconclusive';
+    verdictKind?: 'exact' | 'related' | 'unknown';
     claimedModel: string;
     expectedClass?: string | null;
     topClass?: string;
+    closestClass?: string;
     topLab?: string;
     topSeries?: string;
     topProbability?: number;
@@ -212,7 +213,7 @@ export interface TokenizerProbeSummary {
 export interface FingerprintRunItem {
   id: string;
   target: AccountTarget;
-  status: 'pending' | 'running' | 'done' | 'error';
+  status: 'pending' | 'running' | 'done' | 'error' | 'aborted';
   decision: 'scored' | 'partial' | 'unscorable' | 'not_model' | 'route_rejected' | 'error';
   snapshotSha256: string;
   snapshotBuiltAt: string;

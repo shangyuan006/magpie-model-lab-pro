@@ -68,6 +68,22 @@ export async function removeOwnerRecordIfMatch(dataDir: string, nonce: string): 
   }
 }
 
+export async function probeExistingServiceHealth(
+  port: number,
+): Promise<{ ok: boolean; service?: string; configDigest?: string } | null> {
+  try {
+    const res = await loopbackFetch(`http://127.0.0.1:${port}/_lab/health`, { timeoutMs: 1_500 });
+    if (!res.ok) return null;
+    const data = await res.json<{ ok?: boolean; service?: string; configDigest?: string }>();
+    if (data.ok && data.service === 'magpie-model-lab-pro') {
+      return { ok: true, service: data.service, configDigest: data.configDigest };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Politely asks an existing instance on the same port to flush state and release the port.
  * Never kills unknown processes.
@@ -103,8 +119,13 @@ export async function requestPortHandover(
 
 /**
  * Observes shared Magpie Bun host shutdown via stdin EOF without closing stdin or calling process.exit().
+ * Only binds SIGTERM/SIGINT when `handleSignals: true` (standalone CLI mode), so we never swallow
+ * process signals in the shared Magpie plugin host.
  */
-export function attachHostLifecycleHooks(onShutdown: () => Promise<void> | void): () => void {
+export function attachHostLifecycleHooks(
+  onShutdown: () => Promise<void> | void,
+  opts: { handleSignals?: boolean } = {},
+): () => void {
   let triggered = false;
   const trigger = () => {
     if (triggered) return;
@@ -113,22 +134,25 @@ export function attachHostLifecycleHooks(onShutdown: () => Promise<void> | void)
   };
 
   const onStdinEnd = () => trigger();
-  const onSigTerm = () => trigger();
-  const onSigInt = () => trigger();
+  const onSig = () => trigger();
 
   if (process.stdin && !process.stdin.isTTY) {
     process.stdin.on('end', onStdinEnd);
     process.stdin.on('close', onStdinEnd);
   }
-  process.on('SIGTERM', onSigTerm);
-  process.on('SIGINT', onSigInt);
+  if (opts.handleSignals) {
+    process.on('SIGTERM', onSig);
+    process.on('SIGINT', onSig);
+  }
 
   return () => {
     if (process.stdin && !process.stdin.isTTY) {
       process.stdin.off('end', onStdinEnd);
       process.stdin.off('close', onStdinEnd);
     }
-    process.off('SIGTERM', onSigTerm);
-    process.off('SIGINT', onSigInt);
+    if (opts.handleSignals) {
+      process.off('SIGTERM', onSig);
+      process.off('SIGINT', onSig);
+    }
   };
 }

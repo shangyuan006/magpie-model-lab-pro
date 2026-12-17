@@ -5,11 +5,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   computeDeterministicRestDayMinutes,
+  computeNextScheduledTime,
+  formatLocalDate,
   isInsideQuietWindow,
   isRestDay,
 } from '../src/engines/scheduler.ts';
 import { LabStore } from '../src/storage/store.ts';
-import type { FingerprintRun } from '../src/types.ts';
+import type { FingerprintRun, MonitorPlan } from '../src/types.ts';
 
 test('Quiet window handles cross-midnight schedules and CN calendar overrides weekend on makeup workdays', () => {
   const quiet = { enabled: true, start: '23:30', end: '07:30' };
@@ -30,6 +32,30 @@ test('Quiet window handles cross-midnight schedules and CN calendar overrides we
   for (const min of s1) {
     assert.ok(min >= 7 * 60 + 30 && min < 23 * 60 + 30);
   }
+
+  // P0-6 regression: rest day with restDaySamples=0 MUST skip directly to next workday (never run on rest day!)
+  const zeroRestPlan: MonitorPlan = {
+    id: 'plan-zero-rest',
+    name: 'No rest day',
+    module: 'fingerprint',
+    enabled: true,
+    intervalMinutes: 60,
+    jitterMinutes: 0,
+    quietWindow: quiet,
+    holidayRegion: 'CN',
+    restDaySamples: 0,
+    targets: [],
+    options: {},
+  };
+  // 2026-04-04 (Sat) .. 2026-04-06 (Mon) are Qingming holidays; next workday is 2026-04-07 (Tue)
+  const nextAfterHoliday = computeNextScheduledTime(zeroRestPlan, new Date('2026-04-04T10:00:00'));
+  assert.equal(formatLocalDate(nextAfterHoliday), '2026-04-07');
+  assert.equal(isInsideQuietWindow(nextAfterHoliday, quiet), false);
+
+  // After the last rest-day slot on a rest day, next run must move to the next day (NOT hourly tonight!)
+  const threeRestPlan: MonitorPlan = { ...zeroRestPlan, id: 'plan-3-rest', restDaySamples: 3 };
+  const lateRestDay = computeNextScheduledTime(threeRestPlan, new Date('2026-04-04T22:55:00'));
+  assert.notEqual(formatLocalDate(lateRestDay), '2026-04-04');
 });
 
 test('LabStore keeps usage ledger on run deletion, protects locked runs, and computes fingerprint calendar', async () => {
@@ -72,7 +98,7 @@ test('LabStore keeps usage ledger on run deletion, protects locked runs, and com
           snapshotSha256: 'abc123',
           snapshotBuiltAt: '2026-12-14T00:00:00Z',
           topCandidate: topId
-            ? { id: topId, displayName: topId, family: 'claude', familyName: 'Claude', score: 2, probability: 0.9, frequencyRank: 1, positionalRank: 1 }
+            ? { id: topId, displayName: topId, family: 'claude', familyName: 'Claude', score: 2, probability: 0.9, rank: 1 }
             : null,
           candidates: [],
           samples: [],

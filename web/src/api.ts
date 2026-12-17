@@ -14,6 +14,7 @@ import type {
 export interface BootstrapPayload {
   demo: boolean;
   chromeAvailable: boolean;
+  activeRunIds: string[];
   targets: AccountTarget[];
   warnings: string[];
   runs: LabRun[];
@@ -32,11 +33,21 @@ export interface BootstrapPayload {
   };
 }
 
+export interface SummaryUpdatePayload {
+  plans: MonitorPlan[];
+  usageLedger: UsageLedgerEntry[];
+  fingerprintCalendar: FingerprintCalendarCell[];
+  degradationVerdicts: DegradationVerdict[];
+  activeRunIds: string[];
+}
+
 export class LabApiClient {
   private token: string;
+  private onSessionExpired?: () => void;
 
-  constructor(token: string) {
+  constructor(token: string, onSessionExpired?: () => void) {
     this.token = token;
+    this.onSessionExpired = onSessionExpired;
   }
 
   private async request<T>(relPath: string, init: RequestInit = {}): Promise<T> {
@@ -49,9 +60,12 @@ export class LabApiClient {
       headers['content-type'] = 'application/json';
     }
     const res = await fetch(clean, { ...init, headers });
-    const data = await res.json().catch(() => ({}));
+    const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+    if (res.status === 401 && data.code === 'SESSION_EXPIRED') {
+      this.onSessionExpired?.();
+    }
     if (!res.ok) {
-      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+      throw new Error(data.error || `HTTP ${res.status}`);
     }
     return data as T;
   }
@@ -68,17 +82,24 @@ export class LabApiClient {
     return this.request(`./api/preview/${encodeURIComponent(previewId)}/payload`);
   }
 
-  runPelican(targets: AccountTarget[], sceneId?: string): Promise<{ run: PelicanRun }> {
+  runPelican(targets: AccountTarget[], sceneId?: string): Promise<{ run: PelicanRun; accepted?: boolean }> {
     return this.request('./api/runs/pelican', {
       method: 'POST',
       body: JSON.stringify({ targets, sceneId }),
     });
   }
 
-  retryPelican(runId: string, itemIds?: string[]): Promise<{ run: PelicanRun }> {
+  retryPelican(runId: string, itemIds?: string[]): Promise<{ run: PelicanRun; accepted?: boolean }> {
     return this.request(`./api/runs/pelican/${encodeURIComponent(runId)}/retry`, {
       method: 'POST',
       body: JSON.stringify({ itemIds }),
+    });
+  }
+
+  cancelRun(runId: string): Promise<{ ok: boolean }> {
+    return this.request(`./api/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+      body: '{}',
     });
   }
 
@@ -96,7 +117,7 @@ export class LabApiClient {
     );
   }
 
-  runReasoning(targets: AccountTarget[], suiteId: string, seed?: number): Promise<{ run: ReasoningRun }> {
+  runReasoning(targets: AccountTarget[], suiteId: string, seed?: number): Promise<{ run: ReasoningRun; accepted?: boolean }> {
     return this.request('./api/runs/reasoning', {
       method: 'POST',
       body: JSON.stringify({ targets, suiteId, seed }),
@@ -109,7 +130,7 @@ export class LabApiClient {
     strictMode?: boolean;
     earlyStop?: boolean;
     includeTokenizer?: boolean;
-  }): Promise<{ run: FingerprintRun }> {
+  }): Promise<{ run: FingerprintRun; accepted?: boolean }> {
     return this.request('./api/runs/fingerprint', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -142,10 +163,17 @@ export class LabApiClient {
     return this.request(`./api/plans/${encodeURIComponent(planId)}`, { method: 'DELETE' });
   }
 
-  runPlanNow(planId: string): Promise<{ runId?: string; skipped?: string }> {
+  runPlanNow(planId: string): Promise<{ accepted?: boolean; planId?: string }> {
     return this.request(`./api/plans/${encodeURIComponent(planId)}/run-now`, {
       method: 'POST',
       body: '{}',
+    });
+  }
+
+  updateSettings(patch: Partial<BootstrapPayload['settings']>): Promise<{ settings: BootstrapPayload['settings'] }> {
+    return this.request('./api/settings', {
+      method: 'POST',
+      body: JSON.stringify(patch),
     });
   }
 
@@ -153,11 +181,10 @@ export class LabApiClient {
     return this.request('./api/export');
   }
 
-  /**
-   * Authenticated fetch-based SSE subscription (cookie-free for Magpie opaque sandbox).
-   */
   subscribeEvents(handlers: {
     onRunUpdate?: (payload: { runId: string; module: string; run: LabRun }) => void;
+    onPlanUpdate?: (payload: { planId: string; plan: MonitorPlan }) => void;
+    onSummaryUpdate?: (payload: SummaryUpdatePayload) => void;
     onResync?: () => void;
   }): () => void {
     const controller = new AbortController();
@@ -170,6 +197,10 @@ export class LabApiClient {
             headers: { 'x-lab-token': this.token },
             signal: controller.signal,
           });
+          if (res.status === 401) {
+            this.onSessionExpired?.();
+            return;
+          }
           if (!res.ok || !res.body) {
             await new Promise((r) => setTimeout(r, 3000));
             continue;
@@ -193,6 +224,8 @@ export class LabApiClient {
                 try {
                   const data = JSON.parse(raw);
                   if (currentEvent === 'run:update') handlers.onRunUpdate?.(data);
+                  else if (currentEvent === 'plan:update') handlers.onPlanUpdate?.(data);
+                  else if (currentEvent === 'summary:update') handlers.onSummaryUpdate?.(data);
                   else if (currentEvent === 'resync') handlers.onResync?.();
                 } catch {
                   // Ignore malformed event
