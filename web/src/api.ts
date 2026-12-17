@@ -1,0 +1,219 @@
+import type {
+  AccountTarget,
+  DegradationVerdict,
+  FingerprintCalendarCell,
+  FingerprintRun,
+  LabRun,
+  MonitorPlan,
+  PelicanRun,
+  ReasoningRun,
+  UsageLedgerEntry,
+  VisualJudgeResult,
+} from '../../src/types.ts';
+
+export interface BootstrapPayload {
+  demo: boolean;
+  chromeAvailable: boolean;
+  targets: AccountTarget[];
+  warnings: string[];
+  runs: LabRun[];
+  plans: MonitorPlan[];
+  usageLedger: UsageLedgerEntry[];
+  fingerprintCalendar: FingerprintCalendarCell[];
+  degradationVerdicts: DegradationVerdict[];
+  scenes: Array<{ id: string; title: string; setting: string; props: string; lighting: string }>;
+  suites: Array<{ id: string; version: string; name: string; description: string }>;
+  snapshots: Array<{ sha256: string; builtAt: string; modelCount: number; downloadedAt: string; source: string }>;
+  currentSnapshot: { sha256: string; builtAt: string; modelCount: number; downloadedAt: string; source: string } | null;
+  settings: {
+    retentionMaxRuns: number;
+    maskAccountsByDefault: boolean;
+    defaultJudgeTargetId?: string;
+  };
+}
+
+export class LabApiClient {
+  private token: string;
+
+  constructor(token: string) {
+    this.token = token;
+  }
+
+  private async request<T>(relPath: string, init: RequestInit = {}): Promise<T> {
+    const clean = relPath.startsWith('./') ? relPath : `./${relPath.replace(/^\/+/, '')}`;
+    const headers: Record<string, string> = {
+      'x-lab-token': this.token,
+      ...(init.headers as Record<string, string> | undefined),
+    };
+    if (init.body && !headers['content-type']) {
+      headers['content-type'] = 'application/json';
+    }
+    const res = await fetch(clean, { ...init, headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    }
+    return data as T;
+  }
+
+  bootstrap(): Promise<BootstrapPayload> {
+    return this.request<BootstrapPayload>('./api/bootstrap');
+  }
+
+  refreshTargets(): Promise<{ targets: AccountTarget[]; warnings: string[]; demo: boolean }> {
+    return this.request('./api/targets');
+  }
+
+  getPreviewPayload(previewId: string): Promise<{ id: string; kind: 'svg' | 'html'; code: string; challengeCode: string }> {
+    return this.request(`./api/preview/${encodeURIComponent(previewId)}/payload`);
+  }
+
+  runPelican(targets: AccountTarget[], sceneId?: string): Promise<{ run: PelicanRun }> {
+    return this.request('./api/runs/pelican', {
+      method: 'POST',
+      body: JSON.stringify({ targets, sceneId }),
+    });
+  }
+
+  retryPelican(runId: string, itemIds?: string[]): Promise<{ run: PelicanRun }> {
+    return this.request(`./api/runs/pelican/${encodeURIComponent(runId)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ itemIds }),
+    });
+  }
+
+  runVisualJudge(
+    runId: string,
+    itemId: string,
+    payload: { judgeTarget: AccountTarget; frames?: string[]; captureMode?: 'browser-svg' | 'headless-cdp' },
+  ): Promise<{ visualJudge: VisualJudgeResult; run: PelicanRun }> {
+    return this.request(
+      `./api/runs/pelican/${encodeURIComponent(runId)}/items/${encodeURIComponent(itemId)}/visual-judge`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  runReasoning(targets: AccountTarget[], suiteId: string, seed?: number): Promise<{ run: ReasoningRun }> {
+    return this.request('./api/runs/reasoning', {
+      method: 'POST',
+      body: JSON.stringify({ targets, suiteId, seed }),
+    });
+  }
+
+  runFingerprint(payload: {
+    targets: AccountTarget[];
+    snapshotSha256?: string;
+    strictMode?: boolean;
+    earlyStop?: boolean;
+    includeTokenizer?: boolean;
+  }): Promise<{ run: FingerprintRun }> {
+    return this.request('./api/runs/fingerprint', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  refreshFingerprintBank(): Promise<{
+    current: BootstrapPayload['currentSnapshot'];
+    snapshots: BootstrapPayload['snapshots'];
+  }> {
+    return this.request('./api/fingerprint/bank/refresh', { method: 'POST', body: '{}' });
+  }
+
+  deleteRun(runId: string): Promise<{ ok: boolean }> {
+    return this.request(`./api/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' });
+  }
+
+  setRunProtected(runId: string, isProtected: boolean): Promise<{ run: LabRun }> {
+    return this.request(`./api/runs/${encodeURIComponent(runId)}/protect`, {
+      method: 'POST',
+      body: JSON.stringify({ protected: isProtected }),
+    });
+  }
+
+  savePlan(plan: Partial<MonitorPlan>): Promise<{ plan: MonitorPlan }> {
+    return this.request('./api/plans', { method: 'POST', body: JSON.stringify(plan) });
+  }
+
+  deletePlan(planId: string): Promise<{ ok: boolean }> {
+    return this.request(`./api/plans/${encodeURIComponent(planId)}`, { method: 'DELETE' });
+  }
+
+  runPlanNow(planId: string): Promise<{ runId?: string; skipped?: string }> {
+    return this.request(`./api/plans/${encodeURIComponent(planId)}/run-now`, {
+      method: 'POST',
+      body: '{}',
+    });
+  }
+
+  exportSnapshot(): Promise<unknown> {
+    return this.request('./api/export');
+  }
+
+  /**
+   * Authenticated fetch-based SSE subscription (cookie-free for Magpie opaque sandbox).
+   */
+  subscribeEvents(handlers: {
+    onRunUpdate?: (payload: { runId: string; module: string; run: LabRun }) => void;
+    onResync?: () => void;
+  }): () => void {
+    const controller = new AbortController();
+    let stopped = false;
+
+    const connect = async () => {
+      while (!stopped) {
+        try {
+          const res = await fetch('./api/events', {
+            headers: { 'x-lab-token': this.token },
+            signal: controller.signal,
+          });
+          if (!res.ok || !res.body) {
+            await new Promise((r) => setTimeout(r, 3000));
+            continue;
+          }
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buffer = '';
+          let currentEvent = 'message';
+
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done || stopped) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              if (line.startsWith('event:')) {
+                currentEvent = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                const raw = line.slice(5).trim();
+                try {
+                  const data = JSON.parse(raw);
+                  if (currentEvent === 'run:update') handlers.onRunUpdate?.(data);
+                  else if (currentEvent === 'resync') handlers.onResync?.();
+                } catch {
+                  // Ignore malformed event
+                }
+              } else if (line === '') {
+                currentEvent = 'message';
+              }
+            }
+          }
+          reader.releaseLock();
+        } catch {
+          if (stopped) break;
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+      }
+    };
+
+    void connect();
+    return () => {
+      stopped = true;
+      controller.abort();
+    };
+  }
+}

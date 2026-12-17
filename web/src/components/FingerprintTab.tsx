@@ -1,0 +1,310 @@
+import { useState } from 'react';
+import type { AccountTarget, FingerprintRun } from '../../../src/types.ts';
+import type { BootstrapPayload, LabApiClient } from '../api.ts';
+import { maskAccountName } from '../magpie-bridge.ts';
+
+interface FingerprintTabProps {
+  api: LabApiClient;
+  runs: FingerprintRun[];
+  snapshots: BootstrapPayload['snapshots'];
+  currentSnapshot: BootstrapPayload['currentSnapshot'];
+  selectedTargets: AccountTarget[];
+  masked: boolean;
+  busy: boolean;
+  onRunStart: () => void;
+  onRunEnd: () => void;
+  onReload: () => Promise<void>;
+  onError: (msg: string) => void;
+}
+
+export function FingerprintTab(props: FingerprintTabProps) {
+  const [snapshotSha, setSnapshotSha] = useState('');
+  const [earlyStop, setEarlyStop] = useState(true);
+  const [strictMode, setStrictMode] = useState(false);
+  const [includeTokenizer, setIncludeTokenizer] = useState(true);
+  const [refreshingBank, setRefreshingBank] = useState(false);
+
+  const handleRun = async (overrideSnapshot?: string) => {
+    if (!props.selectedTargets.length) {
+      props.onError('请先在左侧选择至少一个模型目标。');
+      return;
+    }
+    props.onRunStart();
+    try {
+      await props.api.runFingerprint({
+        targets: props.selectedTargets,
+        snapshotSha256: overrideSnapshot || snapshotSha || undefined,
+        strictMode,
+        earlyStop: strictMode ? false : earlyStop,
+        includeTokenizer,
+      });
+      await props.onReload();
+    } catch (err) {
+      props.onError((err as Error).message);
+    } finally {
+      props.onRunEnd();
+    }
+  };
+
+  const handleRefreshBank = async () => {
+    setRefreshingBank(true);
+    try {
+      await props.api.refreshFingerprintBank();
+      await props.onReload();
+    } catch (err) {
+      props.onError((err as Error).message);
+    } finally {
+      setRefreshingBank(false);
+    }
+  };
+
+  return (
+    <div className="stack">
+      <div className="card stack">
+        <div className="space-between">
+          <div>
+            <h3>Dubias 11 语种模型指纹 + 差分分词器主动探测</h3>
+            <div className="muted">
+              对齐 Ikaleio/dubias main（11 语种挑战 + 3 项 not_model 预筛 + 62 类开源分词器开集贝叶斯探测）；路由不符直接拒评。
+            </div>
+          </div>
+          <div className="row">
+            <button className="btn" disabled={refreshingBank} onClick={handleRefreshBank}>
+              {refreshingBank ? '更新参考库…' : '更新 Dubias 参考库'}
+            </button>
+            <button className="btn btn-primary" disabled={props.busy} onClick={() => handleRun()}>
+              开始指纹检测 ({props.selectedTargets.length})
+            </button>
+          </div>
+        </div>
+
+        <div className="row">
+          <label className="row">
+            <span className="muted">参考库快照：</span>
+            <select
+              className="select"
+              value={snapshotSha}
+              onChange={(e) => setSnapshotSha(e.target.value)}
+            >
+              <option value="">
+                最新快照 ({props.currentSnapshot ? `${props.currentSnapshot.modelCount} 模型 · ${props.currentSnapshot.sha256.slice(0, 8)}` : '运行前自动下载'})
+              </option>
+              {props.snapshots.map((s) => (
+                <option key={s.sha256} value={s.sha256}>
+                  {s.builtAt.slice(0, 10)} · {s.modelCount} 模型 · {s.sha256.slice(0, 10)}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="row">
+            <input
+              type="checkbox"
+              checked={includeTokenizer}
+              onChange={(e) => setIncludeTokenizer(e.target.checked)}
+            />
+            <span>附加差分分词器探测（11–13 次短请求）</span>
+          </label>
+
+          <label className="row">
+            <input
+              type="checkbox"
+              checked={earlyStop}
+              disabled={strictMode}
+              onChange={(e) => setEarlyStop(e.target.checked)}
+            />
+            <span>凑满 N 个数后 1.5s 提前断流省费</span>
+          </label>
+
+          <label className="row">
+            <input
+              type="checkbox"
+              checked={strictMode}
+              onChange={(e) => setStrictMode(e.target.checked)}
+            />
+            <span>严格模式（3 条完整未截断）</span>
+          </label>
+        </div>
+      </div>
+
+      {props.runs.length === 0 ? (
+        <div className="card muted">尚无指纹检测记录。</div>
+      ) : (
+        props.runs.slice(0, 8).map((run) => (
+          <div key={run.id} className="card stack">
+            <div className="space-between">
+              <div className="row">
+                <strong>指纹批次</strong>
+                <span className="badge">快照: {run.snapshotSha256.slice(0, 10)}</span>
+                {run.includeTokenizer && <span className="badge badge-ok">含分词器探测</span>}
+                <span className="muted">{new Date(run.createdAt).toLocaleString()}</span>
+              </div>
+              <div className="row">
+                <button
+                  className="btn btn-sm"
+                  disabled={props.busy}
+                  onClick={() => handleRun(run.snapshotSha256)}
+                >
+                  锁定原快照复测
+                </button>
+                <button
+                  className="btn btn-sm btn-danger"
+                  disabled={Boolean(run.protected)}
+                  onClick={async () => {
+                    await props.api.deleteRun(run.id);
+                    await props.onReload();
+                  }}
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+
+            <div className="stack">
+              {run.items.map((item) => (
+                <div key={item.id} className="card stack" style={{ background: 'var(--bg)' }}>
+                  <div className="space-between">
+                    <div>
+                      <strong>{item.target.model}</strong>
+                      <span className="muted" style={{ marginLeft: 8 }}>
+                        {item.target.providerLabel} · {maskAccountName(item.target.accountLabel, props.masked)}
+                      </span>
+                    </div>
+                    <div className="row">
+                      <span
+                        className={`badge ${
+                          item.routeVerification.status === 'verified'
+                            ? 'badge-ok'
+                            : item.routeVerification.status === 'violation'
+                              ? 'badge-danger'
+                              : 'badge-warn'
+                        }`}
+                      >
+                        路由: {item.routeVerification.status}
+                      </span>
+                      <span
+                        className={`badge ${
+                          item.decision === 'scored'
+                            ? 'badge-ok'
+                            : item.decision === 'route_rejected' || item.decision === 'not_model'
+                              ? 'badge-danger'
+                              : 'badge-warn'
+                        }`}
+                      >
+                        判定: {item.decision}
+                      </span>
+                    </div>
+                  </div>
+
+                  {item.note && <div className="muted">{item.note}</div>}
+
+                  {item.candidates.length > 0 && (
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>#</th>
+                          <th>候选模型（闭集参考库）</th>
+                          <th>家族</th>
+                          <th>综合分</th>
+                          <th>闭集校准概率</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {item.candidates.slice(0, 5).map((cand, idx) => (
+                          <tr key={cand.id}>
+                            <td>{idx + 1}</td>
+                            <td>
+                              <strong>{cand.displayName}</strong>
+                            </td>
+                            <td>{cand.familyName}</td>
+                            <td>{cand.score.toFixed(3)}</td>
+                            <td>
+                              {cand.probability !== null ? (
+                                <div className="row">
+                                  <div className="bar-track">
+                                    <div
+                                      className="bar-fill"
+                                      style={{ width: `${Math.round(cand.probability * 100)}%` }}
+                                    />
+                                  </div>
+                                  <span>{(cand.probability * 100).toFixed(1)}%</span>
+                                </div>
+                              ) : (
+                                <span className="muted">无校准概率</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+
+                  <div className="row">
+                    {item.samples.map((s) => (
+                      <span
+                        key={s.index}
+                        className={`badge ${s.valid ? 'badge-ok' : 'badge-warn'}`}
+                        title={`lag1=${s.diagnostics?.lag1Autocorr ?? '-'} adj<=20=${s.diagnostics?.adjacentSmallStepRatio ?? '-'} gap1-3<=20=${s.diagnostics?.gap13SmallStepRatio ?? '-'}`}
+                      >
+                        #{s.index} [{s.language}] {s.parsedCount}/{s.expectedCount}
+                        {s.truncatedEarly ? ' ⚡早停' : ''}
+                        {s.diagnostics?.hasNegativeOrDecimal ? ' ⚠含小数/负数' : ''}
+                      </span>
+                    ))}
+                  </div>
+
+                  {item.tokenizerProbe && (
+                    <div className="alert stack" style={{ gap: 6 }}>
+                      <div className="space-between">
+                        <strong>
+                          第二验证维度 · 差分分词器主动探测（{item.tokenizerProbe.answeredProbes} 次探针）
+                        </strong>
+                        {item.tokenizerProbe.verdict ? (
+                          <span
+                            className={`badge ${
+                              item.tokenizerProbe.verdict.status === 'match'
+                                ? 'badge-ok'
+                                : item.tokenizerProbe.verdict.status === 'mismatch'
+                                  ? 'badge-danger'
+                                  : 'badge-warn'
+                            }`}
+                          >
+                            {item.tokenizerProbe.verdict.status === 'match'
+                              ? '分词器与声明一致'
+                              : item.tokenizerProbe.verdict.status === 'mismatch'
+                                ? '分词器与声明冲突'
+                                : item.tokenizerProbe.verdict.status === 'unmapped'
+                                  ? '未映射模型'
+                                  : '尚无定论'}
+                          </span>
+                        ) : (
+                          <span className="badge badge-danger">探测失败</span>
+                        )}
+                      </div>
+                      {item.tokenizerProbe.baselineDrift && (
+                        <div style={{ color: 'var(--danger)', fontSize: 12 }}>
+                          ⚠ 检测到首尾基准输入 Token 飘移，上游可能存在动态提示词注入。
+                        </div>
+                      )}
+                      {item.tokenizerProbe.verdict && (
+                        <div className="muted">
+                          最可能谱系：{item.tokenizerProbe.verdict.topSeries || item.tokenizerProbe.verdict.topClass}
+                          {' · '}置信度 {((item.tokenizerProbe.verdict.topProbability || 0) * 100).toFixed(1)}%
+                          {' · '}未收录概率 {((item.tokenizerProbe.verdict.unknownProbability || 0) * 100).toFixed(1)}%
+                          {item.tokenizerProbe.verdict.note ? ` · ${item.tokenizerProbe.verdict.note}` : ''}
+                        </div>
+                      )}
+                      {item.tokenizerProbe.error && (
+                        <div style={{ color: 'var(--danger)', fontSize: 12 }}>{item.tokenizerProbe.error}</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        ))
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,88 @@
+{
+  "name": "magpie-model-lab-pro",
+  "version": "0.1.0",
+  "description": "Magpie Model Lab Pro: Pelican Animation, Anti-Memorization Candy & Seeded Reasoning, Dubias Fingerprint + Differential Tokenizer Probe, Visual Auto-Judging, and Scheduled Monitoring for Magpie Desktop & Docker/Web.",
+  "type": "module",
+  "license": "MIT",
+  "main": "dist/plugin.js",
+  "files": [
+    "dist",
+    "page",
+    "data",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0",
+    "bun": ">=1.3.0"
+  },
+  "scripts": {
+    "dev": "node src/cli.ts --demo",
+    "start": "node src/cli.ts",
+    "build:ui": "vite build",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "audit:dual": "node scripts/audit-dual-compat.mjs",
+    "check": "npm run typecheck && npm run build && npm run audit:dual && npm run test"
+  },
+  "magpie": {
+    "page": {
+      "title": "Model Lab Pro",
+      "titles": {
+        "zh": "模型实验室 Pro",
+        "zh-TW": "模型實驗室 Pro",
+        "ja": "モデルラボ Pro",
+        "de": "Modell-Labor Pro"
+      },
+      "file": "page/index.html",
+      "keepAlive": true,
+      "service": {
+        "port": 3491,
+        "option": "port"
+      }
+    },
+    "actions": [
+      {
+        "id": "model-lab-fingerprint",
+        "menu": "provider",
+        "title": "Lab Fingerprint",
+        "titles": {
+          "zh": "实验室指纹检测",
+          "zh-TW": "實驗室指紋檢測",
+          "ja": "ラボ指紋検査",
+          "de": "Labor-Fingerabdruck"
+        }
+      }
+    ],
+    "options": {
+      "port": 3491,
+      "gatewayKeyName": ""
+    },
+    "permissions": []
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "magpie-page",
+    "model-lab",
+    "llm-benchmark",
+    "pelican",
+    "fingerprint",
+    "tokenizer"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "esbuild": "^0.25.3",
+    "fzstd": "^0.1.1",
+    "gifenc": "^1.0.3",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
