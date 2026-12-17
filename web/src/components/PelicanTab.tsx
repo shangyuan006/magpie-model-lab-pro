@@ -16,6 +16,8 @@ interface PelicanTabProps {
   scenes: BootstrapPayload['scenes'];
   allTargets: AccountTarget[];
   selectedTargets: AccountTarget[];
+  visualJudgeEnabled: boolean;
+  onVisualJudgeEnabledChange: (enabled: boolean) => void;
   defaultJudgeTargetId?: string;
   onDefaultJudgeChange: (targetId: string) => void;
   masked: boolean;
@@ -143,9 +145,9 @@ export function PelicanTab(props: PelicanTabProps) {
       <div className="card stack">
         <div className="space-between">
           <div>
-            <h3>鹈鹕骑车动画实验室 · 随机场景 + 6 位防背题口令 + 视觉自动评分</h3>
+            <h3>鹈鹕骑车动画实验室 · 随机场景 + 6 位防背题口令</h3>
             <div className="muted">
-              作品通过 data:text/html 双重沙箱 iframe 渲染；支持异步排队与中途取消；无 Chrome Docker 下自动用前端 SMIL+CSS 步进抽帧。
+              作品通过 data:text/html 双重沙箱 iframe 渲染，支持异步排队、中途取消与纯前端导出；视觉自动评分为可选开关（默认关闭）。
             </div>
           </div>
           <button className="btn btn-primary" onClick={handleLaunch}>
@@ -167,27 +169,40 @@ export function PelicanTab(props: PelicanTabProps) {
           </label>
 
           <label className="row">
-            <span className="muted">独立视觉评委：</span>
-            <select
-              className="select"
-              value={judgeTargetId}
-              onChange={(e) => {
-                setJudgeTargetId(e.target.value);
-                props.onDefaultJudgeChange(e.target.value);
-              }}
-            >
-              <option value="">选择视觉评委模型（禁止同名自评）</option>
-              {props.allTargets.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.model} ({t.providerLabel} · {maskAccountName(t.accountLabel, props.masked)})
-                </option>
-              ))}
-            </select>
+            <input
+              type="checkbox"
+              checked={props.visualJudgeEnabled}
+              onChange={(e) => props.onVisualJudgeEnabledChange(e.target.checked)}
+            />
+            <span>启用视觉自动评分（可选）</span>
           </label>
 
-          <span className={`badge ${props.chromeAvailable ? 'badge-ok' : ''}`}>
-            抽帧模式: {props.chromeAvailable ? '优先无头 Chrome CDP（全动画支持）' : '前端 SVG SMIL+CSS 步进'}
-          </span>
+          {props.visualJudgeEnabled && (
+            <>
+              <label className="row">
+                <span className="muted">独立视觉评委：</span>
+                <select
+                  className="select"
+                  value={judgeTargetId}
+                  onChange={(e) => {
+                    setJudgeTargetId(e.target.value);
+                    props.onDefaultJudgeChange(e.target.value);
+                  }}
+                >
+                  <option value="">选择视觉评委模型（禁止同名自评）</option>
+                  {props.allTargets.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.model} ({t.providerLabel} · {maskAccountName(t.accountLabel, props.masked)})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <span className={`badge ${props.chromeAvailable ? 'badge-ok' : ''}`}>
+                抽帧模式: {props.chromeAvailable ? '优先无头 Chrome CDP（全动画支持）' : '前端 SVG SMIL+CSS 步进'}
+              </span>
+            </>
+          )}
         </div>
       </div>
 
@@ -347,13 +362,15 @@ export function PelicanTab(props: PelicanTabProps) {
                       <div className="row">
                         {item.previewId && (
                           <>
-                            <button
-                              className="btn btn-sm btn-primary"
-                              disabled={judgingKey === item.id}
-                              onClick={() => handleVisualJudge(run, item)}
-                            >
-                              {judgingKey === item.id ? '抽帧评判中…' : '6 帧视觉自动打分'}
-                            </button>
+                            {props.visualJudgeEnabled && (
+                              <button
+                                className="btn btn-sm btn-primary"
+                                disabled={judgingKey === item.id}
+                                onClick={() => handleVisualJudge(run, item)}
+                              >
+                                {judgingKey === item.id ? '抽帧评判中…' : '6 帧视觉自动打分'}
+                              </button>
+                            )}
                             <button
                               className="btn btn-sm"
                               disabled={exportingKey === `${item.id}:png`}

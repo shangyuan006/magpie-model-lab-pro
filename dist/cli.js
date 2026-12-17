@@ -700,7 +700,8 @@ var LabStore = class {
       receipts: [],
       settings: {
         retentionMaxRuns: DEFAULT_RETENTION_MAX_RUNS,
-        maskAccountsByDefault: false
+        maskAccountsByDefault: false,
+        visualJudgeEnabled: false
       },
       damagedNotes: []
     };
@@ -721,6 +722,7 @@ var LabStore = class {
           settings: {
             retentionMaxRuns: parsed.settings?.retentionMaxRuns ?? DEFAULT_RETENTION_MAX_RUNS,
             maskAccountsByDefault: Boolean(parsed.settings?.maskAccountsByDefault),
+            visualJudgeEnabled: Boolean(parsed.settings?.visualJudgeEnabled),
             defaultJudgeTargetId: parsed.settings?.defaultJudgeTargetId
           },
           damagedNotes: Array.isArray(parsed.damagedNotes) ? parsed.damagedNotes : []
@@ -930,6 +932,9 @@ var LabStore = class {
     }
     if (patch.maskAccountsByDefault !== void 0) {
       next.maskAccountsByDefault = Boolean(patch.maskAccountsByDefault);
+    }
+    if (patch.visualJudgeEnabled !== void 0) {
+      next.visualJudgeEnabled = Boolean(patch.visualJudgeEnabled);
     }
     if (patch.defaultJudgeTargetId !== void 0) {
       next.defaultJudgeTargetId = typeof patch.defaultJudgeTargetId === "string" && patch.defaultJudgeTargetId.trim() ? patch.defaultJudgeTargetId.trim() : void 0;
@@ -2559,7 +2564,7 @@ import { randomBytes as randomBytes4, randomInt } from "node:crypto";
 import { randomUUID } from "node:crypto";
 var DEFAULT_SINGLE_MODEL_CHAR_BUDGET = 1e6;
 var DEFAULT_ROUND_CHAR_BUDGET = 6e6;
-var USER_AGENT = "magpie-model-lab-pro/0.2.1";
+var USER_AGENT = "magpie-model-lab-pro/0.2.2";
 function isRestrictedTemperatureModel(model) {
   const low = String(model || "").toLowerCase();
   return /\bo[134](?:-|$)/.test(low) || /\bgpt-5\b|\bgpt-5[.-]/.test(low) || low.includes("codex");
@@ -6169,7 +6174,7 @@ async function startLabServer(config2) {
           {
             ok: true,
             service: "magpie-model-lab-pro",
-            version: "0.2.1",
+            version: "0.2.2",
             port: boundPort,
             configDigest,
             demo: config2.demo

@@ -129,12 +129,17 @@ test('LabStore keeps usage ledger on run deletion, protects locked runs, and com
     assert.equal(store.hasReceiptForSlot('plan-x', '2026-12-17T10:00'), true);
     await store.finishReceipt(rcpt.id, 'completed', { runId: 'fp-1' });
 
+    // Visual judge setting defaults to false and persists across reloads
+    assert.equal(store.getSettings().visualJudgeEnabled, false);
+    await store.updateSettings({ visualJudgeEnabled: true });
+
     // Reload from disk verifies atomic persistence
     const reloaded = new LabStore(dir);
     await reloaded.load();
     assert.equal(reloaded.getRuns().length, 1);
     assert.equal(reloaded.getUsageLedger()[0].totalTokens, 300);
     assert.equal(reloaded.hasReceiptForSlot('plan-x', '2026-12-17T10:00'), true);
+    assert.equal(reloaded.getSettings().visualJudgeEnabled, true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

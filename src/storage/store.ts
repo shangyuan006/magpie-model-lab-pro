@@ -40,6 +40,7 @@ export interface PersistedState {
   settings: {
     retentionMaxRuns: number;
     maskAccountsByDefault: boolean;
+    visualJudgeEnabled: boolean;
     defaultJudgeTargetId?: string;
   };
   damagedNotes: string[];
@@ -98,6 +99,7 @@ export class LabStore {
       settings: {
         retentionMaxRuns: DEFAULT_RETENTION_MAX_RUNS,
         maskAccountsByDefault: false,
+        visualJudgeEnabled: false,
       },
       damagedNotes: [],
     };
@@ -120,6 +122,7 @@ export class LabStore {
           settings: {
             retentionMaxRuns: parsed.settings?.retentionMaxRuns ?? DEFAULT_RETENTION_MAX_RUNS,
             maskAccountsByDefault: Boolean(parsed.settings?.maskAccountsByDefault),
+            visualJudgeEnabled: Boolean(parsed.settings?.visualJudgeEnabled),
             defaultJudgeTargetId: parsed.settings?.defaultJudgeTargetId,
           },
           damagedNotes: Array.isArray(parsed.damagedNotes) ? parsed.damagedNotes : [],
@@ -366,6 +369,9 @@ export class LabStore {
     }
     if (patch.maskAccountsByDefault !== undefined) {
       next.maskAccountsByDefault = Boolean(patch.maskAccountsByDefault);
+    }
+    if (patch.visualJudgeEnabled !== undefined) {
+      next.visualJudgeEnabled = Boolean(patch.visualJudgeEnabled);
     }
     if (patch.defaultJudgeTargetId !== undefined) {
       next.defaultJudgeTargetId =

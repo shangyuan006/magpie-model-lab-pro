@@ -47,6 +47,9 @@ export function App() {
     return saved === 'light' ? 'light' : 'dark';
   });
   const [masked, setMasked] = useState<boolean>(() => safeGetStorage('mlp_masked') === '1');
+  const [visualJudgeEnabled, setVisualJudgeEnabled] = useState<boolean>(
+    () => safeGetStorage('mlp_visual_judge') === '1',
+  );
   const [protocolOverrides, setProtocolOverrides] = useState<Record<string, ProtocolMode>>({});
   const [data, setData] = useState<BootstrapPayload | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -84,6 +87,7 @@ export function App() {
       const next = await api.bootstrap();
       setData(next);
       setMasked(Boolean(next.settings.maskAccountsByDefault));
+      setVisualJudgeEnabled(Boolean(next.settings.visualJudgeEnabled));
       setSelectedIds((prev) => {
         if (prev.length > 0) return prev.filter((id) => next.targets.some((t) => t.id === id));
         return next.targets.slice(0, 2).map((t) => t.id);
@@ -177,6 +181,16 @@ export function App() {
     }
   };
 
+  const handleToggleVisualJudge = async (enabled: boolean) => {
+    setVisualJudgeEnabled(enabled);
+    safeSetStorage('mlp_visual_judge', enabled ? '1' : '0');
+    try {
+      await api.updateSettings({ visualJudgeEnabled: enabled });
+    } catch {
+      // Non-fatal
+    }
+  };
+
   const handleDefaultJudgeChange = async (targetId: string) => {
     try {
       await api.updateSettings({ defaultJudgeTargetId: targetId });
@@ -199,7 +213,7 @@ export function App() {
             className={`tab-btn ${tab === 'pelican' ? 'active' : ''}`}
             onClick={() => setTab('pelican')}
           >
-            鹈鹕动画 & 视觉评分
+            鹈鹕动画
           </button>
           <button
             className={`tab-btn ${tab === 'reasoning' ? 'active' : ''}`}
@@ -301,6 +315,8 @@ export function App() {
                 scenes={data.scenes}
                 allTargets={data.targets}
                 selectedTargets={selectedTargets}
+                visualJudgeEnabled={visualJudgeEnabled}
+                onVisualJudgeEnabledChange={(enabled) => void handleToggleVisualJudge(enabled)}
                 defaultJudgeTargetId={data.settings.defaultJudgeTargetId}
                 onDefaultJudgeChange={(id) => void handleDefaultJudgeChange(id)}
                 masked={masked}

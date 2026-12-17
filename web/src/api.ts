@@ -29,6 +29,7 @@ export interface BootstrapPayload {
   settings: {
     retentionMaxRuns: number;
     maskAccountsByDefault: boolean;
+    visualJudgeEnabled: boolean;
     defaultJudgeTargetId?: string;
   };
 }

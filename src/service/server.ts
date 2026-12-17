@@ -262,7 +262,7 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
           {
             ok: true,
             service: 'magpie-model-lab-pro',
-            version: '0.2.1',
+            version: '0.2.2',
             port: boundPort,
             configDigest,
             demo: config.demo,
@@ -1036,6 +1036,7 @@ async function handleApiRequest(ctx: {
     const body = await readJsonBody<{
       retentionMaxRuns?: number;
       maskAccountsByDefault?: boolean;
+      visualJudgeEnabled?: boolean;
       defaultJudgeTargetId?: string;
     }>(req);
     const settings = await store.updateSettings(body);

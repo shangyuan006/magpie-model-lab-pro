@@ -37,6 +37,7 @@ export function MonitorTab(props: MonitorTabProps) {
   const [restDaySamples, setRestDaySamples] = useState(3);
   const [includeTokenizer, setIncludeTokenizer] = useState(true);
   const [planSuiteId, setPlanSuiteId] = useState(props.suites[0]?.id || 'full-reasoning-v1');
+  const [planVisualJudgeEnabled, setPlanVisualJudgeEnabled] = useState(false);
   const [planJudgeId, setPlanJudgeId] = useState('');
 
   const handleCreatePlan = async () => {
@@ -45,7 +46,7 @@ export function MonitorTab(props: MonitorTabProps) {
       return;
     }
     const visualJudgeTarget =
-      module === 'pelican' && planJudgeId
+      module === 'pelican' && planVisualJudgeEnabled && planJudgeId
         ? props.allTargets.find((t) => t.id === planJudgeId) || null
         : null;
     try {
@@ -202,14 +203,30 @@ export function MonitorTab(props: MonitorTabProps) {
           )}
 
           {module === 'pelican' && (
-            <select className="select" value={planJudgeId} onChange={(e) => setPlanJudgeId(e.target.value)}>
-              <option value="">定时视觉评委（可选，需本机 Chrome）</option>
-              {props.allTargets.map((t) => (
-                <option key={t.id} value={t.id}>
-                  评委: {t.model} ({maskAccountName(t.accountLabel, props.masked)})
-                </option>
-              ))}
-            </select>
+            <>
+              <label className="row">
+                <input
+                  type="checkbox"
+                  checked={planVisualJudgeEnabled}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setPlanVisualJudgeEnabled(checked);
+                    if (!checked) setPlanJudgeId('');
+                  }}
+                />
+                <span>启用视觉自动评分（可选）</span>
+              </label>
+              {planVisualJudgeEnabled && (
+                <select className="select" value={planJudgeId} onChange={(e) => setPlanJudgeId(e.target.value)}>
+                  <option value="">选择定时视觉评委（需本机 Chrome）</option>
+                  {props.allTargets.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      评委: {t.model} ({maskAccountName(t.accountLabel, props.masked)})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </>
           )}
 
           <button className="btn btn-primary" onClick={handleCreatePlan}>
