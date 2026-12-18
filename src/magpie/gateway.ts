@@ -4,7 +4,7 @@ import { decodeUtf8HeaderValue, encodeHeaderAccountPin, loopbackFetch } from './
 
 export const DEFAULT_SINGLE_MODEL_CHAR_BUDGET = 1_000_000;
 export const DEFAULT_ROUND_CHAR_BUDGET = 6_000_000;
-export const USER_AGENT = 'magpie-model-lab-pro/0.2.2';
+export const USER_AGENT = 'magpie-model-lab-pro/0.2.3';
 
 /**
  * Models that reject or ignore explicit `temperature` parameters on OpenAI/Magpie endpoints.

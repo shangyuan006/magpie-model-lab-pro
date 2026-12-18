@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { AccountTarget, FingerprintRun } from '../../../src/types.ts';
 import type { BootstrapPayload, LabApiClient } from '../api.ts';
 import { maskAccountName } from '../magpie-bridge.ts';
@@ -21,6 +21,16 @@ export function FingerprintTab(props: FingerprintTabProps) {
   const [strictMode, setStrictMode] = useState(false);
   const [includeTokenizer, setIncludeTokenizer] = useState(true);
   const [refreshingBank, setRefreshingBank] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const visibleRuns = props.runs.slice(0, 8);
+  const hasRunningItem = visibleRuns.some((run) => run.items.some((item) => item.status === 'running'));
+  useEffect(() => {
+    if (!hasRunningItem) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 200);
+    return () => window.clearInterval(timer);
+  }, [hasRunningItem]);
 
   const handleRun = async (overrideSnapshot?: string) => {
     if (!props.selectedTargets.length) {
@@ -206,6 +216,22 @@ export function FingerprintTab(props: FingerprintTabProps) {
                         >
                           {item.status === 'aborted' ? '已中止' : `判定: ${item.decision}`}
                         </span>
+                        {item.status === 'pending' ? (
+                          <span className="badge">排队中</span>
+                        ) : item.status === 'running' ? (
+                          <span className="badge badge-warn">
+                            已用{' '}
+                            {(
+                              Math.max(
+                                0,
+                                nowMs - (Date.parse(item.startedAt || run.createdAt) || nowMs),
+                              ) / 1000
+                            ).toFixed(1)}
+                            s
+                          </span>
+                        ) : (
+                          <span className="badge">{(item.latencyMs / 1000).toFixed(1)}s</span>
+                        )}
                       </div>
                     </div>
 

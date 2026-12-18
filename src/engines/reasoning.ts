@@ -411,7 +411,9 @@ export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promis
   const roundBudget = { remaining: DEFAULT_ROUND_CHAR_BUDGET };
 
   const runTarget = async (item: ReasoningRunItem) => {
+    const startedAtMs = Date.now();
     item.status = 'running';
+    item.startedAt = new Date(startedAtMs).toISOString();
     await opts.store.upsertRun(run);
     opts.events.emit('run:update', { runId: run.id, module: 'reasoning', run }, `run:${run.id}`);
 
@@ -498,6 +500,9 @@ export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promis
       if (item.status === 'error') {
         item.error = answers[0]?.error || '全部题目请求失败';
       }
+    }
+    if (item.latencyMs <= 0) {
+      item.latencyMs = Math.max(0, Date.now() - startedAtMs);
     }
     await opts.store.upsertRun(run);
     opts.events.emit('run:update', { runId: run.id, module: 'reasoning', run }, `run:${run.id}`);

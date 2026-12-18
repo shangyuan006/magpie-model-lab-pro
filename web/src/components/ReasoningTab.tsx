@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { AccountTarget, ReasoningRun } from '../../../src/types.ts';
 import type { BootstrapPayload, LabApiClient } from '../api.ts';
 import { maskAccountName } from '../magpie-bridge.ts';
@@ -17,6 +17,16 @@ interface ReasoningTabProps {
 export function ReasoningTab(props: ReasoningTabProps) {
   const [suiteId, setSuiteId] = useState(props.suites[0]?.id || 'full-reasoning-v1');
   const [seedInput, setSeedInput] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const visibleRuns = props.runs.slice(0, 8);
+  const hasRunningItem = visibleRuns.some((run) => run.items.some((item) => item.status === 'running'));
+  useEffect(() => {
+    if (!hasRunningItem) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 200);
+    return () => window.clearInterval(timer);
+  }, [hasRunningItem]);
 
   const handleRun = async (customSuite?: string, customSeed?: number) => {
     if (!props.selectedTargets.length) {
@@ -150,7 +160,18 @@ export function ReasoningTab(props: ReasoningTabProps) {
                           </span>
                         )}
                       </td>
-                      <td>{(item.latencyMs / 1000).toFixed(1)}s</td>
+                      <td>
+                        {item.status === 'pending'
+                          ? '排队中'
+                          : item.status === 'running'
+                            ? `已用 ${(
+                                Math.max(
+                                  0,
+                                  nowMs - (Date.parse(item.startedAt || run.createdAt) || nowMs),
+                                ) / 1000
+                              ).toFixed(1)}s`
+                            : `${(item.latencyMs / 1000).toFixed(1)}s`}
+                      </td>
                       <td>
                         {item.usage.totalTokens} tok
                         {item.usage.estimatedCostUsd !== null ? ` · $${item.usage.estimatedCostUsd.toFixed(4)}` : ''}

@@ -4,6 +4,7 @@ import type {
   PelicanAudit,
   PelicanRun,
   PelicanRunItem,
+  ReasoningEffortLevel,
   TokenUsage,
 } from '../types.ts';
 import {
@@ -244,6 +245,23 @@ export function auditPelicanArtwork(
   };
 }
 
+const ALLOWED_REASONING_EFFORTS = new Set<ReasoningEffortLevel>([
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+export function normalizeReasoningEffort(value?: string): ReasoningEffortLevel | undefined {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  return ALLOWED_REASONING_EFFORTS.has(normalized as ReasoningEffortLevel)
+    ? (normalized as ReasoningEffortLevel)
+    : undefined;
+}
+
 export interface ExecutePelicanOptions {
   gatewayUrl: string;
   apiKey: string;
@@ -251,6 +269,7 @@ export interface ExecutePelicanOptions {
   events: EventStreamHub;
   targets: AccountTarget[];
   sceneId?: string;
+  reasoningEffort?: string;
   planId?: string;
   existingRun?: PelicanRun;
   retryItemIds?: string[];
@@ -260,11 +279,13 @@ export interface ExecutePelicanOptions {
 export function createPendingPelicanRun(params: {
   targets: AccountTarget[];
   sceneId?: string;
+  reasoningEffort?: string;
   planId?: string;
 }): PelicanRun {
   const scene = pickPelicanScene(params.sceneId);
   const challengeCode = generateChallengeCode();
   const prompt = buildPelicanPrompt(scene, challengeCode);
+  const reasoningEffort = normalizeReasoningEffort(params.reasoningEffort);
   return {
     id: `pel-${Date.now()}-${randomBytes(4).toString('hex')}`,
     module: 'pelican',
@@ -273,20 +294,26 @@ export function createPendingPelicanRun(params: {
     sceneId: scene.id,
     sceneTitle: scene.title,
     challengeCode,
+    reasoningEffort,
     prompt,
-    items: params.targets.map((target, idx) => ({
-      id: `item-${idx + 1}-${randomBytes(3).toString('hex')}`,
-      target,
-      status: 'pending',
-      latencyMs: 0,
-      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
-      routeVerification: {
-        status: 'unverified',
-        requestedProvider: target.provider,
-        requestedAccount: target.accountPin,
-        requestedModel: target.model,
-      },
-    })),
+    items: params.targets.map((target, idx) => {
+      const effectiveTarget: AccountTarget = reasoningEffort
+        ? { ...target, reasoningEffort }
+        : { ...target };
+      return {
+        id: `item-${idx + 1}-${randomBytes(3).toString('hex')}`,
+        target: effectiveTarget,
+        status: 'pending',
+        latencyMs: 0,
+        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
+        routeVerification: {
+          status: 'unverified',
+          requestedProvider: effectiveTarget.provider,
+          requestedAccount: effectiveTarget.accountPin,
+          requestedModel: effectiveTarget.model,
+        },
+      };
+    }),
   };
 }
 
@@ -297,6 +324,7 @@ export async function executePelicanRun(opts: ExecutePelicanOptions): Promise<Pe
     : createPendingPelicanRun({
         targets: opts.targets,
         sceneId: opts.sceneId,
+        reasoningEffort: opts.reasoningEffort,
         planId: opts.planId,
       });
   const challengeCode = run.challengeCode;
@@ -331,7 +359,10 @@ export async function executePelicanRun(opts: ExecutePelicanOptions): Promise<Pe
       const item = itemsToRun[idx];
       if (opts.signal?.aborted) break;
 
+      const startedAtMs = Date.now();
       item.status = 'running';
+      item.startedAt = new Date(startedAtMs).toISOString();
+      item.latencyMs = 0;
       item.error = undefined;
       await opts.store.upsertRun(run);
       opts.events.emit('run:update', { runId: run.id, module: 'pelican', run }, `run:${run.id}`);
@@ -379,6 +410,7 @@ export async function executePelicanRun(opts: ExecutePelicanOptions): Promise<Pe
           res.usage,
         );
       } catch (err) {
+        item.latencyMs = Math.max(0, Date.now() - startedAtMs);
         if (opts.signal?.aborted) {
           item.status = 'aborted';
           item.error = '任务已取消。';

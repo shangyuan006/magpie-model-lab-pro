@@ -2564,7 +2564,7 @@ import { randomBytes as randomBytes4, randomInt } from "node:crypto";
 import { randomUUID } from "node:crypto";
 var DEFAULT_SINGLE_MODEL_CHAR_BUDGET = 1e6;
 var DEFAULT_ROUND_CHAR_BUDGET = 6e6;
-var USER_AGENT = "magpie-model-lab-pro/0.2.2";
+var USER_AGENT = "magpie-model-lab-pro/0.2.3";
 function isRestrictedTemperatureModel(model) {
   const low = String(model || "").toLowerCase();
   return /\bo[134](?:-|$)/.test(low) || /\bgpt-5\b|\bgpt-5[.-]/.test(low) || low.includes("codex");
@@ -3156,10 +3156,24 @@ function auditPelicanArtwork(artwork, challengeCode) {
     passedStatic
   };
 }
+var ALLOWED_REASONING_EFFORTS = /* @__PURE__ */ new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+]);
+function normalizeReasoningEffort(value) {
+  const normalized = String(value ?? "").trim().toLowerCase();
+  return ALLOWED_REASONING_EFFORTS.has(normalized) ? normalized : void 0;
+}
 function createPendingPelicanRun(params) {
   const scene = pickPelicanScene(params.sceneId);
   const challengeCode = generateChallengeCode();
   const prompt = buildPelicanPrompt(scene, challengeCode);
+  const reasoningEffort = normalizeReasoningEffort(params.reasoningEffort);
   return {
     id: `pel-${Date.now()}-${randomBytes4(4).toString("hex")}`,
     module: "pelican",
@@ -3168,20 +3182,24 @@ function createPendingPelicanRun(params) {
     sceneId: scene.id,
     sceneTitle: scene.title,
     challengeCode,
+    reasoningEffort,
     prompt,
-    items: params.targets.map((target, idx) => ({
-      id: `item-${idx + 1}-${randomBytes4(3).toString("hex")}`,
-      target,
-      status: "pending",
-      latencyMs: 0,
-      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
-      routeVerification: {
-        status: "unverified",
-        requestedProvider: target.provider,
-        requestedAccount: target.accountPin,
-        requestedModel: target.model
-      }
-    }))
+    items: params.targets.map((target, idx) => {
+      const effectiveTarget = reasoningEffort ? { ...target, reasoningEffort } : { ...target };
+      return {
+        id: `item-${idx + 1}-${randomBytes4(3).toString("hex")}`,
+        target: effectiveTarget,
+        status: "pending",
+        latencyMs: 0,
+        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
+        routeVerification: {
+          status: "unverified",
+          requestedProvider: effectiveTarget.provider,
+          requestedAccount: effectiveTarget.accountPin,
+          requestedModel: effectiveTarget.model
+        }
+      };
+    })
   };
 }
 async function executePelicanRun(opts) {
@@ -3189,6 +3207,7 @@ async function executePelicanRun(opts) {
   const run = opts.existingRun ? structuredClone(opts.existingRun) : createPendingPelicanRun({
     targets: opts.targets,
     sceneId: opts.sceneId,
+    reasoningEffort: opts.reasoningEffort,
     planId: opts.planId
   });
   const challengeCode = run.challengeCode;
@@ -3216,7 +3235,10 @@ async function executePelicanRun(opts) {
       const idx = cursor++;
       const item = itemsToRun[idx];
       if (opts.signal?.aborted) break;
+      const startedAtMs = Date.now();
       item.status = "running";
+      item.startedAt = new Date(startedAtMs).toISOString();
+      item.latencyMs = 0;
       item.error = void 0;
       await opts.store.upsertRun(run);
       opts.events.emit("run:update", { runId: run.id, module: "pelican", run }, `run:${run.id}`);
@@ -3260,6 +3282,7 @@ async function executePelicanRun(opts) {
           res.usage
         );
       } catch (err2) {
+        item.latencyMs = Math.max(0, Date.now() - startedAtMs);
         if (opts.signal?.aborted) {
           item.status = "aborted";
           item.error = "\u4EFB\u52A1\u5DF2\u53D6\u6D88\u3002";
@@ -3628,7 +3651,9 @@ async function executeReasoningRun(opts) {
   opts.events.emit("run:update", { runId: run.id, module: "reasoning", run }, `run:${run.id}`);
   const roundBudget = { remaining: DEFAULT_ROUND_CHAR_BUDGET };
   const runTarget = async (item) => {
+    const startedAtMs = Date.now();
     item.status = "running";
+    item.startedAt = new Date(startedAtMs).toISOString();
     await opts.store.upsertRun(run);
     opts.events.emit("run:update", { runId: run.id, module: "reasoning", run }, `run:${run.id}`);
     const answers = [];
@@ -3707,6 +3732,9 @@ async function executeReasoningRun(opts) {
       if (item.status === "error") {
         item.error = answers[0]?.error || "\u5168\u90E8\u9898\u76EE\u8BF7\u6C42\u5931\u8D25";
       }
+    }
+    if (item.latencyMs <= 0) {
+      item.latencyMs = Math.max(0, Date.now() - startedAtMs);
     }
     await opts.store.upsertRun(run);
     opts.events.emit("run:update", { runId: run.id, module: "reasoning", run }, `run:${run.id}`);
@@ -4590,7 +4618,9 @@ async function executeFingerprintRun(opts) {
   await opts.store.upsertRun(run);
   opts.events.emit("run:update", { runId: run.id, module: "fingerprint", run }, `run:${run.id}`);
   const runTarget = async (item) => {
+    const startedAtMs = Date.now();
     item.status = "running";
+    item.startedAt = new Date(startedAtMs).toISOString();
     await opts.store.upsertRun(run);
     opts.events.emit("run:update", { runId: run.id, module: "fingerprint", run }, `run:${run.id}`);
     const challenges = generateChallenges(3);
@@ -4752,6 +4782,9 @@ async function executeFingerprintRun(opts) {
       item.latencyMs = totalLatency + tokRes.latencyMs;
     }
     item.status = opts.signal?.aborted ? "aborted" : item.decision === "error" ? "error" : "done";
+    if (item.latencyMs <= 0) {
+      item.latencyMs = Math.max(0, Date.now() - startedAtMs);
+    }
     await opts.store.upsertRun(run);
     opts.events.emit("run:update", { runId: run.id, module: "fingerprint", run }, `run:${run.id}`);
   };
@@ -6174,7 +6207,7 @@ async function startLabServer(config2) {
           {
             ok: true,
             service: "magpie-model-lab-pro",
-            version: "0.2.2",
+            version: "0.2.3",
             port: boundPort,
             configDigest,
             demo: config2.demo
@@ -6560,7 +6593,11 @@ async function handleApiRequest(ctx) {
       sendJson(res, 400, { error: "\u8BF7\u81F3\u5C11\u9009\u62E9\u4E00\u4E2A\u6D4B\u8BD5\u76EE\u6807\u6A21\u578B\u3002" }, corsOrigin);
       return;
     }
-    const pendingRun = createPendingPelicanRun({ targets, sceneId: body.sceneId });
+    const pendingRun = createPendingPelicanRun({
+      targets,
+      sceneId: body.sceneId,
+      reasoningEffort: body.reasoningEffort
+    });
     await store.upsertRun(pendingRun);
     const ctrl = new AbortController();
     const jobPromise = executePelicanRun({
@@ -6569,6 +6606,7 @@ async function handleApiRequest(ctx) {
       store,
       events,
       targets,
+      reasoningEffort: body.reasoningEffort,
       existingRun: pendingRun,
       signal: ctrl.signal
     }).catch(() => {

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { auditPelicanArtwork, extractPelicanArtwork } from '../src/engines/pelican.ts';
+import {
+  auditPelicanArtwork,
+  createPendingPelicanRun,
+  extractPelicanArtwork,
+  normalizeReasoningEffort,
+} from '../src/engines/pelican.ts';
 import { generateReasoningQuestions, gradeReasoningAnswer } from '../src/engines/reasoning.ts';
 import {
   applyVisualJudgeRubric,
@@ -39,6 +44,29 @@ test('Pelican extractor skips small icons, preserves XMLNS, flags external URLs 
   const extArt = extractPelicanArtwork('<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.test/x.png"/></svg>');
   const extAudit = auditPelicanArtwork(extArt, 'A9X4Q2');
   assert.equal(extAudit.hasExternalResources, true);
+
+  // Reasoning effort normalization & propagation into pending Pelican runs
+  assert.equal(normalizeReasoningEffort('HIGH'), 'high');
+  assert.equal(normalizeReasoningEffort('xhigh'), 'xhigh');
+  assert.equal(normalizeReasoningEffort('invalid-level'), undefined);
+  const pending = createPendingPelicanRun({
+    targets: [
+      {
+        id: 'openai/main::gpt-5.2',
+        provider: 'openai',
+        providerLabel: 'OpenAI',
+        accountLabel: 'main',
+        model: 'gpt-5.2',
+        displayModel: 'gpt-5.2',
+        protocol: 'responses',
+        pricing: null,
+        source: 'demo',
+      },
+    ],
+    reasoningEffort: 'high',
+  });
+  assert.equal(pending.reasoningEffort, 'high');
+  assert.equal(pending.items[0].target.reasoningEffort, 'high');
 });
 
 test('Seeded reasoning suite is deterministic and grades FINAL_ANSWER / boxed formats accurately', () => {

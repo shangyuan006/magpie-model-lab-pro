@@ -83,10 +83,18 @@ export class LabApiClient {
     return this.request(`./api/preview/${encodeURIComponent(previewId)}/payload`);
   }
 
-  runPelican(targets: AccountTarget[], sceneId?: string): Promise<{ run: PelicanRun; accepted?: boolean }> {
+  runPelican(
+    targets: AccountTarget[],
+    sceneId?: string,
+    reasoningEffort?: string,
+  ): Promise<{ run: PelicanRun; accepted?: boolean }> {
     return this.request('./api/runs/pelican', {
       method: 'POST',
-      body: JSON.stringify({ targets, sceneId }),
+      body: JSON.stringify({
+        targets,
+        sceneId,
+        reasoningEffort: reasoningEffort || undefined,
+      }),
     });
   }
 

@@ -262,7 +262,7 @@ export async function startLabServer(config: ResolvedConfig): Promise<RunningLab
           {
             ok: true,
             service: 'magpie-model-lab-pro',
-            version: '0.2.2',
+            version: '0.2.3',
             port: boundPort,
             configDigest,
             demo: config.demo,
@@ -709,13 +709,21 @@ async function handleApiRequest(ctx: {
 
   // Async 202 Pelican Run (prevents 504 timeouts behind Nginx / Cloudflare / Docker proxies)
   if (method === 'POST' && pathname === '/api/runs/pelican') {
-    const body = await readJsonBody<{ targets?: AccountTarget[]; sceneId?: string }>(req);
+    const body = await readJsonBody<{
+      targets?: AccountTarget[];
+      sceneId?: string;
+      reasoningEffort?: string;
+    }>(req);
     const targets = Array.isArray(body.targets) ? body.targets : [];
     if (!targets.length) {
       sendJson(res, 400, { error: '请至少选择一个测试目标模型。' }, corsOrigin);
       return;
     }
-    const pendingRun = createPendingPelicanRun({ targets, sceneId: body.sceneId });
+    const pendingRun = createPendingPelicanRun({
+      targets,
+      sceneId: body.sceneId,
+      reasoningEffort: body.reasoningEffort,
+    });
     await store.upsertRun(pendingRun);
     const ctrl = new AbortController();
     const jobPromise = executePelicanRun({
@@ -724,6 +732,7 @@ async function handleApiRequest(ctx: {
       store,
       events,
       targets,
+      reasoningEffort: body.reasoningEffort,
       existingRun: pendingRun,
       signal: ctrl.signal,
     })

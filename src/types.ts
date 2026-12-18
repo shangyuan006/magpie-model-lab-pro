@@ -1,5 +1,6 @@
 export type ProtocolMode = 'chat' | 'responses';
 export type LabModule = 'pelican' | 'reasoning' | 'fingerprint';
+export type ReasoningEffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface TargetPricing {
   inputPer1M: number;
@@ -79,6 +80,7 @@ export interface PelicanRunItem {
   id: string;
   target: AccountTarget;
   status: 'pending' | 'running' | 'done' | 'error' | 'aborted';
+  startedAt?: string;
   latencyMs: number;
   usage: TokenUsage;
   routeVerification: RouteVerification;
@@ -98,6 +100,7 @@ export interface PelicanRun {
   sceneId: string;
   sceneTitle: string;
   challengeCode: string;
+  reasoningEffort?: ReasoningEffortLevel;
   prompt: string;
   items: PelicanRunItem[];
 }
@@ -130,6 +133,7 @@ export interface ReasoningRunItem {
   id: string;
   target: AccountTarget;
   status: 'pending' | 'running' | 'done' | 'error' | 'aborted';
+  startedAt?: string;
   correctCount: number;
   totalCount: number;
   accuracy: number;
@@ -214,6 +218,7 @@ export interface FingerprintRunItem {
   id: string;
   target: AccountTarget;
   status: 'pending' | 'running' | 'done' | 'error' | 'aborted';
+  startedAt?: string;
   decision: 'scored' | 'partial' | 'unscorable' | 'not_model' | 'route_rejected' | 'error';
   snapshotSha256: string;
   snapshotBuiltAt: string;

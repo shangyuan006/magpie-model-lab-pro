@@ -339,7 +339,9 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
   opts.events.emit('run:update', { runId: run.id, module: 'fingerprint', run }, `run:${run.id}`);
 
   const runTarget = async (item: FingerprintRunItem) => {
+    const startedAtMs = Date.now();
     item.status = 'running';
+    item.startedAt = new Date(startedAtMs).toISOString();
     await opts.store.upsertRun(run);
     opts.events.emit('run:update', { runId: run.id, module: 'fingerprint', run }, `run:${run.id}`);
 
@@ -523,6 +525,9 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
     }
 
     item.status = opts.signal?.aborted ? 'aborted' : item.decision === 'error' ? 'error' : 'done';
+    if (item.latencyMs <= 0) {
+      item.latencyMs = Math.max(0, Date.now() - startedAtMs);
+    }
     await opts.store.upsertRun(run);
     opts.events.emit('run:update', { runId: run.id, module: 'fingerprint', run }, `run:${run.id}`);
   };

@@ -1,13 +1,29 @@
 import { useEffect, useState } from 'react';
-import type { AccountTarget, PelicanRun, PelicanRunItem } from '../../../src/types.ts';
+import type { AccountTarget, PelicanRun, PelicanRunItem, ReasoningEffortLevel } from '../../../src/types.ts';
 import type { BootstrapPayload, LabApiClient } from '../api.ts';
-import { exportBlobSafely, maskAccountName } from '../magpie-bridge.ts';
+import { copyTextSafely, exportBlobSafely, isEmbeddedInMagpie, maskAccountName } from '../magpie-bridge.ts';
 import {
   buildSandboxedPreviewDataUrl,
+  buildStandaloneArtworkHtml,
   captureSvgFramesInBrowser,
   exportSvgAsGifBlob,
   exportSvgAsPngBlob,
 } from '../svg-capture.ts';
+
+const REASONING_EFFORT_OPTIONS: Array<{ value: '' | ReasoningEffortLevel; label: string }> = [
+  { value: '', label: '默认（不指定）' },
+  { value: 'none', label: '关闭 (none)' },
+  { value: 'minimal', label: '极低 (minimal)' },
+  { value: 'low', label: '低 (low)' },
+  { value: 'medium', label: '中 (medium)' },
+  { value: 'high', label: '高 (high)' },
+  { value: 'xhigh', label: '超高 (xhigh)' },
+  { value: 'max', label: '最高 (max)' },
+];
+
+type ExportModalState =
+  | { kind: 'image'; filename: string; dataUrl: string }
+  | { kind: 'html'; filename: string; content: string };
 
 interface PelicanTabProps {
   api: LabApiClient;
@@ -30,11 +46,13 @@ interface PelicanTabProps {
 
 export function PelicanTab(props: PelicanTabProps) {
   const [sceneId, setSceneId] = useState('');
+  const [reasoningEffort, setReasoningEffort] = useState<'' | ReasoningEffortLevel>('');
   const [judgeTargetId, setJudgeTargetId] = useState(props.defaultJudgeTargetId || '');
   const [previews, setPreviews] = useState<Record<string, { kind: 'svg' | 'html'; code: string }>>({});
   const [exportingKey, setExportingKey] = useState('');
   const [judgingKey, setJudgingKey] = useState('');
-  const [modalExport, setModalExport] = useState<{ filename: string; dataUrl: string } | null>(null);
+  const [modalExport, setModalExport] = useState<ExportModalState | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     if (props.defaultJudgeTargetId && !judgeTargetId) {
@@ -43,6 +61,14 @@ export function PelicanTab(props: PelicanTabProps) {
   }, [props.defaultJudgeTargetId, judgeTargetId]);
 
   const visibleRuns = props.runs.slice(0, 6);
+  const hasRunningItem = visibleRuns.some((run) => run.items.some((item) => item.status === 'running'));
+
+  useEffect(() => {
+    if (!hasRunningItem) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 200);
+    return () => window.clearInterval(timer);
+  }, [hasRunningItem]);
 
   // P0-7 fix: fetch preview payloads for ALL visible runs (not just runs[0]!)
   useEffect(() => {
@@ -69,7 +95,11 @@ export function PelicanTab(props: PelicanTabProps) {
       return;
     }
     try {
-      await props.api.runPelican(props.selectedTargets, sceneId || undefined);
+      await props.api.runPelican(
+        props.selectedTargets,
+        sceneId || undefined,
+        reasoningEffort || undefined,
+      );
       await props.onReload();
     } catch (err) {
       props.onError((err as Error).message);
@@ -119,19 +149,46 @@ export function PelicanTab(props: PelicanTabProps) {
     }
   };
 
-  const handleExport = async (item: PelicanRunItem, format: 'png' | 'gif') => {
+  const handleExport = async (run: PelicanRun, item: PelicanRunItem, format: 'png' | 'gif' | 'html') => {
     if (!item.previewId) return;
     setExportingKey(`${item.id}:${format}`);
     try {
       const art = previews[item.previewId] || (await props.api.getPreviewPayload(item.previewId));
+      const filename = `pelican-${item.target.model.replace(/[^a-z0-9._-]/gi, '_')}.${format}`;
+
+      if (format === 'html') {
+        const htmlDoc = buildStandaloneArtworkHtml(
+          art.kind,
+          art.code,
+          `${item.target.model} - ${run.sceneTitle} (${run.challengeCode})`,
+        );
+        if (isEmbeddedInMagpie()) {
+          const copied = await copyTextSafely(htmlDoc);
+          setModalExport({ kind: 'html', filename, content: htmlDoc });
+          props.onNotice(
+            copied
+              ? `已复制完整 HTML 源码到剪贴板（${(htmlDoc.length / 1024).toFixed(1)} KiB），粘贴另存为 ${filename} 即可直接打开。`
+              : `Magpie 沙箱不支持直接下载 .html 文件，请在下方预览框全选复制并另存为 ${filename}。`,
+          );
+          return;
+        }
+        const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' });
+        const res = await exportBlobSafely(blob, filename);
+        if (res.savedVia === 'browser') {
+          props.onNotice(`已开始下载 ${filename}`);
+        } else {
+          setModalExport({ kind: 'html', filename, content: htmlDoc });
+        }
+        return;
+      }
+
       const blob =
         format === 'png' ? await exportSvgAsPngBlob(art.code) : await exportSvgAsGifBlob(art.code, 16, 10);
-      const filename = `pelican-${item.target.model.replace(/[^a-z0-9._-]/gi, '_')}.${format}`;
       const res = await exportBlobSafely(blob, filename);
       if (res.savedVia === 'magpie') {
         props.onNotice(`已通过 Magpie 宿主保存 ${filename}`);
       } else if (res.savedVia === 'modal' && res.dataUrl) {
-        setModalExport({ filename, dataUrl: res.dataUrl });
+        setModalExport({ kind: 'image', filename, dataUrl: res.dataUrl });
       }
     } catch (err) {
       props.onError((err as Error).message);
@@ -163,6 +220,21 @@ export function PelicanTab(props: PelicanTabProps) {
               {props.scenes.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.title}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="row">
+            <span className="muted">思考强度：</span>
+            <select
+              className="select"
+              value={reasoningEffort}
+              onChange={(e) => setReasoningEffort(e.target.value as '' | ReasoningEffortLevel)}
+            >
+              {REASONING_EFFORT_OPTIONS.map((opt) => (
+                <option key={opt.value || 'default'} value={opt.value}>
+                  {opt.label}
                 </option>
               ))}
             </select>
@@ -209,16 +281,48 @@ export function PelicanTab(props: PelicanTabProps) {
       {modalExport && (
         <div className="card stack" style={{ borderColor: 'var(--accent)' }}>
           <div className="space-between">
-            <strong>沙箱内动图导出预览：{modalExport.filename}（右键图片「另存为」即可保存）</strong>
-            <button className="btn btn-sm" onClick={() => setModalExport(null)}>
-              关闭
-            </button>
+            <strong>
+              {modalExport.kind === 'image'
+                ? `沙箱内动图导出预览：${modalExport.filename}（右键图片「另存为」即可保存）`
+                : `HTML 单文件源码导出：${modalExport.filename}（保存为 .html 即可双击打开播放）`}
+            </strong>
+            <div className="row">
+              {modalExport.kind === 'html' && (
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={async () => {
+                    const ok = await copyTextSafely(modalExport.content);
+                    props.onNotice(
+                      ok
+                        ? `已复制 ${modalExport.filename} 完整源码到剪贴板`
+                        : '复制失败，请手动全选下方源码复制。',
+                    );
+                  }}
+                >
+                  复制完整 HTML
+                </button>
+              )}
+              <button className="btn btn-sm" onClick={() => setModalExport(null)}>
+                关闭
+              </button>
+            </div>
           </div>
-          <img
-            src={modalExport.dataUrl}
-            alt={modalExport.filename}
-            style={{ maxWidth: 480, borderRadius: 8, border: '1px solid var(--border)' }}
-          />
+          {modalExport.kind === 'image' ? (
+            <img
+              src={modalExport.dataUrl}
+              alt={modalExport.filename}
+              style={{ maxWidth: 480, borderRadius: 8, border: '1px solid var(--border)' }}
+            />
+          ) : (
+            <textarea
+              className="input"
+              readOnly
+              rows={10}
+              value={modalExport.content}
+              onFocus={(e) => e.currentTarget.select()}
+              style={{ width: '100%', fontFamily: 'monospace', fontSize: 12, resize: 'vertical' }}
+            />
+          )}
         </div>
       )}
 
@@ -234,6 +338,7 @@ export function PelicanTab(props: PelicanTabProps) {
                 <div className="row">
                   <strong>{run.sceneTitle}</strong>
                   <span className="badge">校验码: {run.challengeCode}</span>
+                  {run.reasoningEffort && <span className="badge">思考: {run.reasoningEffort}</span>}
                   {isRunning && <span className="badge badge-warn">运行中…</span>}
                   <span className="muted">{new Date(run.createdAt).toLocaleString()}</span>
                 </div>
@@ -296,7 +401,22 @@ export function PelicanTab(props: PelicanTabProps) {
                           <span className={`badge ${routeBadgeClass}`}>
                             路由: {item.routeVerification.status}
                           </span>
-                          <span className="badge">{(item.latencyMs / 1000).toFixed(1)}s</span>
+                          {item.status === 'pending' ? (
+                            <span className="badge">排队中</span>
+                          ) : item.status === 'running' ? (
+                            <span className="badge badge-warn">
+                              已用{' '}
+                              {(
+                                Math.max(
+                                  0,
+                                  nowMs - (Date.parse(item.startedAt || run.createdAt) || nowMs),
+                                ) / 1000
+                              ).toFixed(1)}
+                              s
+                            </span>
+                          ) : (
+                            <span className="badge">{(item.latencyMs / 1000).toFixed(1)}s</span>
+                          )}
                         </div>
                       </div>
 
@@ -373,15 +493,22 @@ export function PelicanTab(props: PelicanTabProps) {
                             )}
                             <button
                               className="btn btn-sm"
+                              disabled={exportingKey === `${item.id}:html`}
+                              onClick={() => handleExport(run, item, 'html')}
+                            >
+                              导出 HTML
+                            </button>
+                            <button
+                              className="btn btn-sm"
                               disabled={exportingKey === `${item.id}:png`}
-                              onClick={() => handleExport(item, 'png')}
+                              onClick={() => handleExport(run, item, 'png')}
                             >
                               导出 PNG
                             </button>
                             <button
                               className="btn btn-sm"
                               disabled={exportingKey === `${item.id}:gif`}
-                              onClick={() => handleExport(item, 'gif')}
+                              onClick={() => handleExport(run, item, 'gif')}
                             >
                               {exportingKey === `${item.id}:gif` ? '编码 GIF…' : '导出 GIF'}
                             </button>

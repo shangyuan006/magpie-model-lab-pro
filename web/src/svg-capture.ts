@@ -1,6 +1,68 @@
 import { applyPalette, GIFEncoder, quantize } from 'gifenc';
 
 /**
+ * Builds a standalone self-contained HTML document suitable for local saving and opening in any browser.
+ */
+export function buildStandaloneArtworkHtml(kind: 'svg' | 'html', code: string, title = 'Pelican Animation'): string {
+  const safeTitle = title
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+  const trimmed = String(code ?? '').trim();
+  if (kind === 'svg') {
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeTitle}</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0f172a;
+      display: grid;
+      place-items: center;
+    }
+    svg {
+      max-width: 100%;
+      max-height: 100%;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+${trimmed}
+</body>
+</html>
+`;
+  }
+  if (/<!doctype\s+html/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (/<html[\s>]/i.test(trimmed)) {
+    return `<!doctype html>\n${trimmed}`;
+  }
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeTitle}</title>
+</head>
+<body>
+${trimmed}
+</body>
+</html>
+`;
+}
+
+/**
  * Builds a strict double-sandboxed data:text/html URL for untrusted model SVG/HTML artwork.
  * Strips HTML comments before locating `<head>` so `<!-- <head> -->` cannot bypass CSP placement.
  */
