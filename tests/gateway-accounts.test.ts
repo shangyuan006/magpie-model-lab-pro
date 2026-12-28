@@ -11,7 +11,7 @@ import {
   resolveMagpieConfigDir,
 } from '../src/magpie/config.ts';
 import { discoverMagpieTargets } from '../src/magpie/accounts.ts';
-import { callMagpieGateway, isRestrictedTemperatureModel } from '../src/magpie/gateway.ts';
+import { callMagpieGateway, extractPartialUsage, isRestrictedTemperatureModel } from '../src/magpie/gateway.ts';
 
 test('normalizeGatewayUrl rewrites Docker 0.0.0.0 and [::] addresses to loopback', () => {
   assert.equal(normalizeGatewayUrl('0.0.0.0:3425'), 'http://127.0.0.1:3425');
@@ -225,6 +225,116 @@ test('callMagpieGateway handles UTF-8 headers, clean-stop [DONE] normalization, 
       messages: [{ role: 'user', content: 'hi' }],
     });
     assert.equal(driftRes.routeVerification.status, 'violation');
+  } finally {
+    await new Promise<void>((r) => mockGateway.close(() => r()));
+  }
+});
+
+test('callMagpieGateway appends omitted Responses tail and preserves partial usage on content_filter/incomplete', async () => {
+  let mode: 'tail' | 'incomplete' | 'chat_filter' = 'tail';
+  const mockGateway = http.createServer((req, res) => {
+    if (req.url === '/v1/responses') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      if (mode === 'tail') {
+        res.write(`data: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: '<svg>' })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+              status: 'completed',
+              model: 'gpt-5.2',
+              usage: { input_tokens: 15, output_tokens: 25, total_tokens: 40 },
+              output: [{ type: 'message', content: [{ type: 'output_text', text: '<svg></svg>' }] }],
+            },
+          })}\n\n`,
+        );
+      } else {
+        res.write(`data: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'partial' })}\n\n`);
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.incomplete',
+            response: {
+              status: 'incomplete',
+              incomplete_details: { reason: 'content_filter' },
+              usage: { input_tokens: 12, output_tokens: 8, total_tokens: 20 },
+            },
+          })}\n\n`,
+        );
+      }
+      res.end();
+      return;
+    }
+    if (req.url === '/v1/chat/completions') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({
+          model: 'gpt-5.2',
+          choices: [{ delta: { content: 'cut' }, finish_reason: 'content_filter' }],
+          usage: { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 },
+        })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((r) => mockGateway.listen(0, '127.0.0.1', () => r()));
+  const port = (mockGateway.address() as { port: number }).port;
+  const target = {
+    id: 'openai/main::gpt-5.2',
+    provider: 'openai',
+    providerLabel: 'OpenAI',
+    accountLabel: 'main',
+    model: 'gpt-5.2',
+    displayModel: 'gpt-5.2',
+    protocol: 'responses' as const,
+    pricing: { inputPer1M: 2, outputPer1M: 8 },
+    source: 'accounts' as const,
+  };
+
+  try {
+    const tailRes = await callMagpieGateway({
+      gatewayUrl: `http://127.0.0.1:${port}`,
+      apiKey: 'k',
+      target,
+      messages: [{ role: 'user', content: 'draw' }],
+    });
+    assert.equal(tailRes.text, '<svg></svg>');
+    assert.equal(tailRes.usage.totalTokens, 40);
+
+    mode = 'incomplete';
+    let caughtResp: unknown;
+    try {
+      await callMagpieGateway({
+        gatewayUrl: `http://127.0.0.1:${port}`,
+        apiKey: 'k',
+        target,
+        messages: [{ role: 'user', content: 'draw' }],
+      });
+    } catch (err) {
+      caughtResp = err;
+    }
+    assert.ok(caughtResp instanceof Error);
+    assert.match(caughtResp.message, /content_filter/);
+    assert.equal(extractPartialUsage(caughtResp)?.totalTokens, 20);
+
+    mode = 'chat_filter';
+    let caughtChat: unknown;
+    try {
+      await callMagpieGateway({
+        gatewayUrl: `http://127.0.0.1:${port}`,
+        apiKey: 'k',
+        target: { ...target, protocol: 'chat' },
+        messages: [{ role: 'user', content: 'hi' }],
+      });
+    } catch (err) {
+      caughtChat = err;
+    }
+    assert.ok(caughtChat instanceof Error);
+    assert.match(caughtChat.message, /content_filter/);
+    assert.equal(extractPartialUsage(caughtChat)?.totalTokens, 13);
   } finally {
     await new Promise<void>((r) => mockGateway.close(() => r()));
   }

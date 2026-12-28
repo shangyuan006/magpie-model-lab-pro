@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { generateChallenges } from '../src/engines/dubias/challenge.js';
+import { packGroup, rerank } from '../src/engines/dubias/rerank.ts';
+import { rankingTemperature, type SharedDetector } from '../src/engines/dubias/shared-detector.ts';
 import { parseNumbers } from '../src/engines/dubias/fingerprint-core.js';
 import { FingerprintBankManager, precheckZstdBuffer } from '../src/engines/fingerprint-bank.ts';
 import { detectPromptLanguage, runDifferentialTokenizerProbe } from '../src/engines/fingerprint-runner.ts';
@@ -179,4 +181,33 @@ test('Dubias Differential Tokenizer Active-Learning Probe identifies o200k_base 
     await new Promise<void>((r) => mockGateway.close(() => r()));
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('Dubias b721cd5 WASM rerank kernel v2 and rankingTemperature select transition_tau accurately', () => {
+  const mkSeq = (seed: number) =>
+    Array.from({ length: 100 }, (_, i) => ((seed * 37 + i * 73 + (i % 7) * 19) % 355) + 1);
+  const groupA = [mkSeq(1), mkSeq(2), mkSeq(3)];
+  const groupB = [mkSeq(11), mkSeq(12), mkSeq(13)];
+  const groupC = [mkSeq(21), mkSeq(22), mkSeq(23)];
+  const groupD = [mkSeq(31), mkSeq(32), mkSeq(33)];
+
+  const references = [groupA, groupB, groupC, groupD].map((g) => [1, ...packGroup(g)]);
+  const baseScores = [0.5, 0.4, 0.3, 0.2];
+  const adjusted = rerank(baseScores, groupA, references, 2);
+  assert.equal(adjusted.length, 4);
+  assert.ok(adjusted.every(Number.isFinite));
+  assert.ok(adjusted[0] > adjusted[1]);
+
+  const stubCal = {
+    schema: 'shared-confidence-v2' as const,
+    method: 'ranking-temperature' as const,
+    tau: 1.5,
+    rerank_tau: 2.2,
+    transition_tau: 2.8,
+    binding: { base_sha256: 'a', reference_sha256: 'b', model_ids: ['m1'] },
+    calibration_run: 'r1',
+  };
+  assert.equal(rankingTemperature({ calibration: stubCal } as SharedDetector), 1.5);
+  assert.equal(rankingTemperature({ calibration: stubCal, rerank: references, rerank_version: 1 } as SharedDetector), 2.2);
+  assert.equal(rankingTemperature({ calibration: stubCal, rerank: references, rerank_version: 2 } as SharedDetector), 2.8);
 });

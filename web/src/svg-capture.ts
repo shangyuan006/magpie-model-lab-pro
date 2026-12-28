@@ -63,23 +63,31 @@ ${trimmed}
 }
 
 /**
+ * In-memory Web Storage polyfill injected inside double-sandboxed preview iframes (`sandbox="allow-scripts"`).
+ * Prevents model-generated HTML animations that touch `localStorage` / `sessionStorage` from crashing with SecurityError,
+ * while remaining strictly isolated in memory and cleared on every reload/replay.
+ */
+const SANDBOX_MEMORY_STORAGE_SHIM = `<script>(function(){function makeStore(){var m=Object.create(null);return{get length(){return Object.keys(m).length;},key:function(i){return Object.keys(m)[i]??null;},getItem:function(k){k=String(k);return Object.prototype.hasOwnProperty.call(m,k)?m[k]:null;},setItem:function(k,v){m[String(k)]=String(v);},removeItem:function(k){delete m[String(k)];},clear:function(){m=Object.create(null);}};}for(var n of['localStorage','sessionStorage']){try{void window[n];}catch(_e){try{Object.defineProperty(window,n,{configurable:true,enumerable:true,value:makeStore()});}catch(_e2){}}}})();</script>`;
+
+/**
  * Builds a strict double-sandboxed data:text/html URL for untrusted model SVG/HTML artwork.
  * Strips HTML comments before locating `<head>` so `<!-- <head> -->` cannot bypass CSP placement.
  */
 export function buildSandboxedPreviewDataUrl(kind: 'svg' | 'html', code: string): string {
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:;" />`;
+  const headInject = `${cspMeta}${SANDBOX_MEMORY_STORAGE_SHIM}`;
   let doc: string;
   if (kind === 'svg') {
-    doc = `<!doctype html><html><head><meta charset="utf-8"/>${cspMeta}<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#0f172a;display:grid;place-items:center;}svg{max-width:100%;max-height:100%;width:100%;height:100%;display:block;}</style></head><body>${code}</body></html>`;
+    doc = `<!doctype html><html><head><meta charset="utf-8"/>${headInject}<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#0f172a;display:grid;place-items:center;}svg{max-width:100%;max-height:100%;width:100%;height:100%;display:block;}</style></head><body>${code}</body></html>`;
   } else {
     // Strip leading HTML comments before finding real <head> tag, or wrap cleanly at top
     const cleaned = code.replace(/<!--[\s\S]*?-->/g, '');
     if (/<head(?:\s[^>]*)?>/i.test(cleaned)) {
-      doc = cleaned.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}${cspMeta}`);
+      doc = cleaned.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}${headInject}`);
     } else if (/<html(?:\s[^>]*)?>/i.test(cleaned)) {
-      doc = cleaned.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}<head><meta charset="utf-8"/>${cspMeta}</head>`);
+      doc = cleaned.replace(/<html(?:\s[^>]*)?>/i, (m) => `${m}<head><meta charset="utf-8"/>${headInject}</head>`);
     } else {
-      doc = `<!doctype html><html><head><meta charset="utf-8"/>${cspMeta}</head><body>${cleaned}</body></html>`;
+      doc = `<!doctype html><html><head><meta charset="utf-8"/>${headInject}</head><body>${cleaned}</body></html>`;
     }
   }
   return `data:text/html;charset=utf-8,${encodeURIComponent(doc)}`;

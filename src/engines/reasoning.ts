@@ -6,7 +6,7 @@ import type {
   ReasoningRun,
   ReasoningRunItem,
 } from '../types.ts';
-import { callMagpieGateway, DEFAULT_ROUND_CHAR_BUDGET } from '../magpie/gateway.ts';
+import { callMagpieGateway, DEFAULT_ROUND_CHAR_BUDGET, extractPartialUsage } from '../magpie/gateway.ts';
 import { sumUsage } from './pelican.ts';
 import type { LabStore } from '../storage/store.ts';
 import type { EventStreamHub } from '../service/event-stream.ts';
@@ -460,6 +460,15 @@ export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promis
           res.usage,
         );
       } catch (err) {
+        const partialUsage = extractPartialUsage(err);
+        if (partialUsage) {
+          await opts.store.recordUsage(
+            item.target.provider,
+            item.target.accountLabel,
+            item.target.model,
+            partialUsage,
+          );
+        }
         answers.push({
           questionId: q.id,
           title: q.title,
@@ -469,7 +478,7 @@ export async function executeReasoningRun(opts: ExecuteReasoningOptions): Promis
           correct: false,
           rawExcerpt: '',
           latencyMs: 0,
-          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
+          usage: partialUsage || { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
           routeVerification: {
             status: 'unverified',
             requestedProvider: item.target.provider,

@@ -11,6 +11,7 @@ import {
   callMagpieGateway,
   DEFAULT_ROUND_CHAR_BUDGET,
   DEFAULT_SINGLE_MODEL_CHAR_BUDGET,
+  extractPartialUsage,
 } from '../magpie/gateway.ts';
 import type { LabStore } from '../storage/store.ts';
 import type { EventStreamHub } from '../service/event-stream.ts';
@@ -411,6 +412,16 @@ export async function executePelicanRun(opts: ExecutePelicanOptions): Promise<Pe
         );
       } catch (err) {
         item.latencyMs = Math.max(0, Date.now() - startedAtMs);
+        const partialUsage = extractPartialUsage(err);
+        if (partialUsage) {
+          item.usage = partialUsage;
+          await opts.store.recordUsage(
+            item.target.provider,
+            item.target.accountLabel,
+            item.target.model,
+            partialUsage,
+          );
+        }
         if (opts.signal?.aborted) {
           item.status = 'aborted';
           item.error = '任务已取消。';

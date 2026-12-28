@@ -8,7 +8,7 @@ import type {
   TokenUsage,
   TokenizerProbeSummary,
 } from '../types.ts';
-import { callMagpieGateway, estimateCostUsd } from '../magpie/gateway.ts';
+import { callMagpieGateway, estimateCostUsd, extractPartialUsage } from '../magpie/gateway.ts';
 import { sumUsage } from './pelican.ts';
 import { generateChallenges } from './dubias/challenge.js';
 import { parseNumbers } from './dubias/fingerprint-core.js';
@@ -433,7 +433,39 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
         );
       } catch (err) {
         if (graceTimer) clearTimeout(graceTimer);
-        if (opts.signal?.aborted) break;
+        const partialUsage = extractPartialUsage(err);
+        if (partialUsage) {
+          await opts.store.recordUsage(
+            item.target.provider,
+            item.target.accountLabel,
+            item.target.model,
+            partialUsage,
+          );
+        }
+        if (opts.signal?.aborted) {
+          if (partialUsage) {
+            sampleRecords.push({
+              index: i + 1,
+              language: lang,
+              expectedCount: ch.expected_count,
+              parsedCount: 0,
+              valid: false,
+              truncatedEarly: true,
+              latencyMs: 0,
+              routeVerification: {
+                status: 'unverified',
+                requestedProvider: item.target.provider,
+                requestedAccount: item.target.accountPin,
+                requestedModel: item.target.model,
+              },
+              usage: partialUsage,
+              error: '任务中途取消（已保留上游已上报用量）。',
+            });
+            item.samples = [...sampleRecords];
+            item.usage = sumUsage(sampleRecords.map((s) => s.usage));
+          }
+          break;
+        }
         outputs.push({ text: '', expected_count: ch.expected_count });
         sampleRecords.push({
           index: i + 1,
@@ -449,7 +481,7 @@ export async function executeFingerprintRun(opts: ExecuteFingerprintOptions): Pr
             requestedAccount: item.target.accountPin,
             requestedModel: item.target.model,
           },
-          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
+          usage: partialUsage || { promptTokens: 0, completionTokens: 0, totalTokens: 0, estimatedCostUsd: null },
           error: (err as Error).message,
         });
       }

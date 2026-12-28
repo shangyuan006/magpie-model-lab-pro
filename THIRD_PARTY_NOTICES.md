@@ -6,7 +6,7 @@ This project incorporates and builds upon the following open-source components a
 - Repository: https://github.com/Ikaleio/dubias (https://lm.ikale.io/)
 - License: MIT License (Copyright (c) 2026 xqy2006 / Ikaleio contributors; algorithm inspiration from `xqy2006/ModelTrace`)
 - Files adapted/included:
-  - `src/engines/dubias/*` (11-language challenge templates, `shared-detector-v2` feature extraction, 3-metric sequence screening, ranking & calibration math, differential tokenizer active-learning & Bayesian posterior)
+  - `src/engines/dubias/*` (11-language challenge templates, `shared-detector-v2` feature extraction, 3-metric sequence screening, shortlist WASM rerank kernel `rerank.ts`/`rerank-wasm.ts` from `b721cd5`, ranking & calibration math, differential tokenizer active-learning & Bayesian posterior)
   - `data/tokenizer_bank.json` (`tokenizer-bank-v1`, 72 probes, 62 open tokenizer classes)
 - Challenge generation, parsing, feature extraction, ranking formulas, and tokenizer Bayesian math follow `Ikaleio/dubias` `main`.
 

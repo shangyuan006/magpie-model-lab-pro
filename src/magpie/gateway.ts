@@ -4,7 +4,41 @@ import { decodeUtf8HeaderValue, encodeHeaderAccountPin, loopbackFetch } from './
 
 export const DEFAULT_SINGLE_MODEL_CHAR_BUDGET = 1_000_000;
 export const DEFAULT_ROUND_CHAR_BUDGET = 6_000_000;
-export const USER_AGENT = 'magpie-model-lab-pro/0.2.3';
+export const USER_AGENT = 'magpie-model-lab-pro/0.2.4';
+
+export class GatewayCallError extends Error {
+  readonly usage?: TokenUsage;
+  readonly latencyMs?: number;
+  readonly finishReason?: string | null;
+
+  constructor(
+    message: string,
+    opts?: { name?: string; usage?: TokenUsage; latencyMs?: number; finishReason?: string | null; cause?: unknown },
+  ) {
+    super(message);
+    this.name = opts?.name || 'GatewayCallError';
+    this.usage = opts?.usage;
+    this.latencyMs = opts?.latencyMs;
+    this.finishReason = opts?.finishReason;
+    if (opts?.cause !== undefined) {
+      (this as { cause?: unknown }).cause = opts.cause;
+    }
+  }
+}
+
+export function extractPartialUsage(err: unknown): TokenUsage | null {
+  if (!err || typeof err !== 'object') return null;
+  const u = (err as { usage?: TokenUsage }).usage;
+  if (!u || typeof u !== 'object') return null;
+  const total = u.totalTokens || (u.promptTokens || 0) + (u.completionTokens || 0);
+  if (total <= 0) return null;
+  return {
+    promptTokens: u.promptTokens || 0,
+    completionTokens: u.completionTokens || 0,
+    totalTokens: total,
+    estimatedCostUsd: u.estimatedCostUsd ?? null,
+  };
+}
 
 /**
  * Models that reject or ignore explicit `temperature` parameters on OpenAI/Magpie endpoints.
@@ -302,6 +336,27 @@ export async function callMagpieGateway(opts: GatewayCallOptions): Promise<Gatew
     let responseModel = headerModel;
     let streamNormalized: string | undefined;
 
+    const currentPartialUsage = (): TokenUsage | undefined => {
+      const total = totalTokens || promptTokens + completionTokens;
+      if (total <= 0) return undefined;
+      return {
+        promptTokens,
+        completionTokens,
+        totalTokens: total,
+        estimatedCostUsd: estimateCostUsd(promptTokens, completionTokens, opts.target.pricing),
+      };
+    };
+
+    const failWithUsage = (message: string, errName?: string, cause?: unknown): never => {
+      throw new GatewayCallError(message, {
+        name: errName,
+        usage: currentPartialUsage(),
+        latencyMs: Math.max(0, Date.now() - startedAt),
+        finishReason,
+        cause,
+      });
+    };
+
     const singleBudget = opts.charBudget ?? DEFAULT_SINGLE_MODEL_CHAR_BUDGET;
     let consumedChars = 0;
 
@@ -311,12 +366,12 @@ export async function callMagpieGateway(opts: GatewayCallOptions): Promise<Gatew
         opts.roundBudget.remaining -= deltaLen;
         if (opts.roundBudget.remaining < 0) {
           innerAbort.abort();
-          throw new Error('整轮输出超过 6M 字符安全预算，已自动熔断。');
+          failWithUsage('整轮输出超过 6M 字符安全预算，已自动熔断。');
         }
       }
       if (consumedChars > singleBudget) {
         innerAbort.abort();
-        throw new Error(`单模型输出超过 ${singleBudget} 字符安全预算，已自动熔断。`);
+        failWithUsage(`单模型输出超过 ${singleBudget} 字符安全预算，已自动熔断。`);
       }
     };
 
@@ -330,6 +385,12 @@ export async function callMagpieGateway(opts: GatewayCallOptions): Promise<Gatew
       completionTokens = extracted.completionTokens;
       totalTokens = extracted.totalTokens || promptTokens + completionTokens;
       if (extracted.responseModel) responseModel = extracted.responseModel;
+      if (protocol === 'responses' && finishReason && finishReason !== 'completed') {
+        failWithUsage(`Responses 终态异常（status=${finishReason}），已拒绝计入评分。`);
+      }
+      if (finishReason === 'content_filter') {
+        failWithUsage('上游触发内容安全过滤（content_filter），已拒绝计入评分。');
+      }
       checkBudget(text.length + reasoningText.length);
     } else {
       const reader = res.body.getReader();
@@ -338,6 +399,13 @@ export async function callMagpieGateway(opts: GatewayCallOptions): Promise<Gatew
       let sawDone = false;
       let sawCompletedEvent = false;
       const responseSegments = new Map<string, string>();
+
+      const ingestUsageObj = (usageObj?: Record<string, number>) => {
+        if (!usageObj) return;
+        promptTokens = usageObj.input_tokens ?? usageObj.prompt_tokens ?? promptTokens;
+        completionTokens = usageObj.output_tokens ?? usageObj.completion_tokens ?? completionTokens;
+        totalTokens = usageObj.total_tokens ?? promptTokens + completionTokens;
+      };
 
       try {
         for (;;) {
@@ -380,40 +448,77 @@ export async function callMagpieGateway(opts: GatewayCallOptions): Promise<Gatew
               } else if (type === 'response.reasoning_summary_text.delta' && typeof evt.delta === 'string') {
                 checkBudget(evt.delta.length);
                 reasoningText += evt.delta;
+              } else if (type === 'response.failed' || type === 'response.incomplete' || type === 'response.cancelled') {
+                const respObj = (evt.response && typeof evt.response === 'object'
+                  ? evt.response
+                  : evt) as Record<string, unknown>;
+                if (typeof respObj.model === 'string') responseModel = respObj.model;
+                ingestUsageObj(respObj.usage as Record<string, number> | undefined);
+                const st = String(respObj.status || type.replace('response.', ''));
+                finishReason = st;
+                const incReason = (respObj.incomplete_details as Record<string, unknown> | undefined)?.reason;
+                const errMsg = (respObj.error as Record<string, unknown> | undefined)?.message;
+                const detail =
+                  typeof errMsg === 'string' && errMsg
+                    ? errMsg
+                    : typeof incReason === 'string' && incReason
+                      ? incReason
+                      : st;
+                failWithUsage(`Responses 流异常终止（${detail}），已保留已上报用量并拒绝误评分。`);
+              } else if (type === 'error') {
+                const errObj = (evt.error && typeof evt.error === 'object' ? evt.error : evt) as Record<string, unknown>;
+                const errMsg = typeof errObj.message === 'string' ? errObj.message : 'Responses 流返回错误事件';
+                failWithUsage(errMsg);
               } else if (type === 'response.completed' && evt.response && typeof evt.response === 'object') {
                 sawCompletedEvent = true;
                 const respObj = evt.response as Record<string, unknown>;
                 if (typeof respObj.model === 'string') responseModel = respObj.model;
-                const usageObj = respObj.usage as Record<string, number> | undefined;
-                if (usageObj) {
-                  promptTokens = usageObj.input_tokens ?? usageObj.prompt_tokens ?? promptTokens;
-                  completionTokens = usageObj.output_tokens ?? usageObj.completion_tokens ?? completionTokens;
-                  totalTokens = usageObj.total_tokens ?? promptTokens + completionTokens;
+                ingestUsageObj(respObj.usage as Record<string, number> | undefined);
+                const respStatus = typeof respObj.status === 'string' ? respObj.status : 'completed';
+                finishReason = respStatus;
+                if (respStatus !== 'completed') {
+                  const incReason = (respObj.incomplete_details as Record<string, unknown> | undefined)?.reason;
+                  failWithUsage(
+                    `Responses 终态为 ${respStatus}${typeof incReason === 'string' ? ` (${incReason})` : ''}，已拒绝计入评分。`,
+                  );
                 }
-                finishReason = String(respObj.status || 'completed');
-                // Verify streamed segment prefixes against completed output_text when present
+                // Verify streamed segment prefixes against completed output_text and append any omitted tail
                 const outputArr = Array.isArray(respObj.output) ? (respObj.output as Array<Record<string, unknown>>) : [];
+                let sawRefusal = false;
+                let completedFullText = '';
                 outputArr.forEach((outItem, outIdx) => {
                   const contentArr = Array.isArray(outItem.content) ? (outItem.content as Array<Record<string, unknown>>) : [];
                   contentArr.forEach((cItem, cIdx) => {
+                    if (cItem.type === 'refusal') {
+                      sawRefusal = true;
+                    }
                     if (cItem.type === 'output_text' && typeof cItem.text === 'string') {
-                      const seg = responseSegments.get(`${outIdx}:${cIdx}`);
+                      completedFullText += cItem.text;
+                      const segKey = `${outIdx}:${cIdx}`;
+                      const seg = responseSegments.get(segKey);
                       if (seg && !cItem.text.startsWith(seg)) {
-                        throw new Error('Responses 流增量与 response.completed 终态文本前缀不一致，已判失败。');
+                        failWithUsage('Responses 流增量与 response.completed 终态文本前缀不一致，已判失败。');
                       }
-                      if (!text && cItem.text) text = cItem.text;
+                      if (seg && cItem.text.length > seg.length) {
+                        const tail = cItem.text.slice(seg.length);
+                        checkBudget(tail.length);
+                        text += tail;
+                        responseSegments.set(segKey, cItem.text);
+                      }
                     }
                   });
                 });
+                if (!text && completedFullText) {
+                  checkBudget(completedFullText.length);
+                  text = completedFullText;
+                }
+                if (!text && sawRefusal) {
+                  failWithUsage('上游返回 refusal 拒答，已保留已上报用量并拒绝计入评分。');
+                }
               }
             } else {
               if (typeof evt.model === 'string') responseModel = evt.model;
-              const usageObj = evt.usage as Record<string, number> | undefined;
-              if (usageObj) {
-                promptTokens = usageObj.prompt_tokens ?? usageObj.input_tokens ?? promptTokens;
-                completionTokens = usageObj.completion_tokens ?? usageObj.output_tokens ?? completionTokens;
-                totalTokens = usageObj.total_tokens ?? promptTokens + completionTokens;
-              }
+              ingestUsageObj(evt.usage as Record<string, number> | undefined);
               const choices = Array.isArray(evt.choices) ? (evt.choices as Array<Record<string, unknown>>) : [];
               for (const choice of choices) {
                 if (typeof choice.finish_reason === 'string' && choice.finish_reason) {
@@ -450,16 +555,33 @@ export async function callMagpieGateway(opts: GatewayCallOptions): Promise<Gatew
           if (abortedEarly) break;
         }
       } catch (err) {
-        if (!abortedEarly) throw err;
+        if (!abortedEarly) {
+          if (err instanceof GatewayCallError) throw err;
+          const partial = currentPartialUsage();
+          if (partial) {
+            const e = err as Error;
+            throw new GatewayCallError(e?.message || String(err), {
+              name: e?.name || 'GatewayCallError',
+              usage: partial,
+              latencyMs: Math.max(0, Date.now() - startedAt),
+              finishReason,
+              cause: err,
+            });
+          }
+          throw err;
+        }
       } finally {
         reader.releaseLock();
       }
 
+      if (!abortedEarly && finishReason === 'content_filter') {
+        failWithUsage('上游触发内容安全过滤（content_filter），已保留已上报用量并拒绝计入评分。');
+      }
       if (!abortedEarly && protocol === 'chat' && !sawDone && finishReason === 'stop') {
         streamNormalized = 'chat-done-after-stop';
       }
       if (!abortedEarly && protocol === 'responses' && !sawCompletedEvent && !text) {
-        throw new Error('Responses 流未收到 response.completed 事件。');
+        failWithUsage('Responses 流未收到 response.completed 事件。');
       }
     }
 
